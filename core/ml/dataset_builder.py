@@ -62,6 +62,7 @@ def compute_stock_features(
     sector: str = "Unknown",
     nifty_df: Optional[pd.DataFrame] = None,
     round_trip_cost_pct: float = DEFAULT_ROUND_TRIP_COST_PCT,
+    exchange_dates: Optional[List[str]] = None,
 ) -> pd.DataFrame:
     """Compute strictly past-only features and multi-horizon net-return targets for one stock."""
     work = _normalize_input_df(df, symbol)
@@ -152,15 +153,63 @@ def compute_stock_features(
     work["symbol"] = symbol
     work["sector"] = sector
 
-    # Multi-horizon net-return targets: enter at T+1 Open, exit at T+H Close, net of costs
-    next_open = o.shift(-1)
-    for h_days in HORIZONS:
-        exit_close = c.shift(-h_days)
-        gross_ret = (exit_close / next_open) - 1.0
-        net_ret = gross_ret - round_trip_cost_pct
-        work[f"target_net_ret_{h_days}d"] = net_ret
-        work[f"target_up_{h_days}d"] = np.where(net_ret.notna(), (net_ret > 0.0).astype(float), np.nan)
+    # Multi-horizon net-return targets aligned to the common exchange calendar:
+    # Entry = exact next exchange session (T+1) Open; Exit = exact T+H exchange session Close.
+    # If the stock has a missing session at T+1 or T+H, target is marked NaN (never shifted to a later date).
+    work["_date_str"] = pd.to_datetime(work["timestamp"]).dt.strftime("%Y-%m-%d")
+    if exchange_dates is not None and len(exchange_dates) > 0:
+        cal_dates = list(exchange_dates)
+    elif nifty_df is not None and not nifty_df.empty:
+        n_norm = _normalize_input_df(nifty_df, "^NSEI")
+        n_dates = pd.to_datetime(n_norm["timestamp"]).dt.strftime("%Y-%m-%d").tolist()
+        cal_dates = sorted(set(n_dates) | set(work["_date_str"].tolist()))
+    else:
+        cal_dates = sorted(set(work["_date_str"].tolist()))
 
+    cal_pos = {d: i for i, d in enumerate(cal_dates)}
+    obs_open = {d: float(val) for d, val in zip(work["_date_str"], o) if pd.notna(val) and float(val) > 0}
+    obs_close = {d: float(val) for d, val in zip(work["_date_str"], c) if pd.notna(val) and float(val) > 0}
+
+    sig_dates = work["_date_str"].tolist()
+    entry_date_col: List[Optional[str]] = []
+    entry_open_vals: List[float] = []
+    for sd in sig_dates:
+        p = cal_pos.get(sd)
+        if p is not None and (p + 1) < len(cal_dates):
+            ed = cal_dates[p + 1]
+            eo = obs_open.get(ed, np.nan)
+            entry_date_col.append(ed)
+            entry_open_vals.append(eo)
+        else:
+            entry_date_col.append(None)
+            entry_open_vals.append(np.nan)
+
+    work["target_entry_date"] = entry_date_col
+    entry_open_arr = np.array(entry_open_vals, dtype=float)
+
+    for h_days in HORIZONS:
+        exit_date_col: List[Optional[str]] = []
+        exit_close_vals: List[float] = []
+        for sd in sig_dates:
+            p = cal_pos.get(sd)
+            if p is not None and (p + h_days) < len(cal_dates):
+                xd = cal_dates[p + h_days]
+                xc = obs_close.get(xd, np.nan)
+                exit_date_col.append(xd)
+                exit_close_vals.append(xc)
+            else:
+                exit_date_col.append(None)
+                exit_close_vals.append(np.nan)
+
+        exit_close_arr = np.array(exit_close_vals, dtype=float)
+        valid_mask = np.isfinite(entry_open_arr) & (entry_open_arr > 0) & np.isfinite(exit_close_arr) & (exit_close_arr > 0)
+        net_ret_arr = np.where(valid_mask, (exit_close_arr / entry_open_arr) - 1.0 - round_trip_cost_pct, np.nan)
+
+        work[f"target_exit_date_{h_days}d"] = exit_date_col
+        work[f"target_net_ret_{h_days}d"] = net_ret_arr
+        work[f"target_up_{h_days}d"] = np.where(valid_mask, (net_ret_arr > 0.0).astype(float), np.nan)
+
+    work = work.drop(columns=["_date_str"])
     return work
 
 
@@ -199,6 +248,18 @@ def build_multi_stock_dataset(
             except Exception:
                 nifty_df = None
 
+    # Build common exchange trading calendar across benchmark + all stock histories
+    cal_set: set = set()
+    if nifty_df is not None and not nifty_df.empty:
+        n_norm = _normalize_input_df(nifty_df, "^NSEI")
+        cal_set.update(pd.to_datetime(n_norm["timestamp"]).dt.strftime("%Y-%m-%d").tolist())
+    for sym, df in stock_dfs.items():
+        if sym.startswith("^") or df is None or df.empty:
+            continue
+        s_norm = _normalize_input_df(df, sym)
+        cal_set.update(pd.to_datetime(s_norm["timestamp"]).dt.strftime("%Y-%m-%d").tolist())
+    exchange_dates = sorted(cal_set)
+
     frames: List[pd.DataFrame] = []
     for sym, df in stock_dfs.items():
         if sym.startswith("^"):
@@ -210,6 +271,7 @@ def build_multi_stock_dataset(
             sector=sec,
             nifty_df=nifty_df,
             round_trip_cost_pct=round_trip_cost_pct,
+            exchange_dates=exchange_dates,
         )
         if not feat_df.empty:
             frames.append(feat_df)

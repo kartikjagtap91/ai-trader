@@ -81,7 +81,9 @@ class NiftyBenchmarkResult:
     continuous_buy_hold_pct: float
     periods_matched: int
     total_periods: int = 0
+    unmatched_periods: int = 0
     coverage_ratio: float = 0.0
+    ml_matched_return_pct: float = 0.0
     missing_dates: List[str] = field(default_factory=list)
     missing_signal_dates: List[str] = field(default_factory=list)
     missing_entry_dates: List[str] = field(default_factory=list)
@@ -116,6 +118,8 @@ class HorizonOOSReport:
     calibration_bands: List[Dict]
     classification: str  # "PROMISING" | "INCONCLUSIVE" | "UNDERPERFORMING"
     decision_reason: str
+    ml_matched_return_pct: float = 0.0
+    nifty_coverage_ratio: float = 0.0
 
 
 def fetch_real_nse_universe(
@@ -335,6 +339,14 @@ def simulate_non_overlapping_portfolio(
                 raise RuntimeError(f"Overlapping invested period detected: entry {entry_dt} <= prev_exit {prev_exit_dt}")
 
             day_slice = fold_df[fold_df["timestamp"] == unique_dates[idx]].dropna(subset=[ret_col])
+            # Enforce exact entry/exit date alignment when target date columns are present
+            entry_dt_str = entry_dt.strftime("%Y-%m-%d")
+            exit_dt_str = exit_dt.strftime("%Y-%m-%d")
+            if "target_entry_date" in day_slice.columns:
+                day_slice = day_slice[day_slice["target_entry_date"] == entry_dt_str]
+            exit_date_col = f"target_exit_date_{horizon}d"
+            if exit_date_col in day_slice.columns:
+                day_slice = day_slice[day_slice[exit_date_col] == exit_dt_str]
             if day_slice.empty:
                 idx += horizon
                 continue
@@ -447,6 +459,7 @@ def compute_nifty_aligned_benchmarks(
     date_to_idx = {d: i for i, d in enumerate(n_work["date_str"])}
 
     comp_aligned = 1.0
+    comp_ml_matched = 1.0
     matched = 0
     missing_sig: List[str] = []
     missing_entry: List[str] = []
@@ -477,10 +490,12 @@ def compute_nifty_aligned_benchmarks(
         exit_close = float(n_work["close"].iloc[exit_idx])
         if entry_open > 0:
             comp_aligned *= exit_close / entry_open
+            comp_ml_matched *= 1.0 + (row.net_return_pct / 100.0)
             matched += 1
 
     all_missing = sorted(set(missing_sig + missing_entry + missing_exit))
     total_periods = len(ledger)
+    unmatched = total_periods - matched
     coverage = round((matched / total_periods), 4) if total_periods > 0 else 0.0
 
     first_dt = pd.to_datetime(test_df["timestamp"].min())
@@ -497,7 +512,9 @@ def compute_nifty_aligned_benchmarks(
         continuous_buy_hold_pct=cont_bh,
         periods_matched=matched,
         total_periods=total_periods,
+        unmatched_periods=unmatched,
         coverage_ratio=coverage,
+        ml_matched_return_pct=round((comp_ml_matched - 1.0) * 100.0, 2) if matched > 0 else 0.0,
         missing_dates=all_missing,
         missing_signal_dates=sorted(set(missing_sig)),
         missing_entry_dates=sorted(set(missing_entry)),
@@ -884,6 +901,8 @@ def validate_horizon_oos(
         nifty_continuous_buy_hold_pct=nifty_bench.continuous_buy_hold_pct,
         nifty_missing_dates=nifty_bench.missing_dates,
         no_trade_return_pct=0.0,
+        ml_matched_return_pct=nifty_bench.ml_matched_return_pct,
+        nifty_coverage_ratio=nifty_bench.coverage_ratio,
         per_fold_calibration=fold_cal_comparison,
         per_fold_top5=per_fold_top5,
         per_year_top5=per_year_top5,
