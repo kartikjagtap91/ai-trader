@@ -36,9 +36,9 @@ def test_nifty_aligned_and_continuous_benchmarks_across_folds_and_missing_dates(
     # Fold 1: signal_date = dates[4] (T+1 Open = dates[5] open = 110.0), exit_date = dates[6] (close = 115.0)
     # Also include a missing signal_date = dates[3]
     ledger = [
-        PortfolioLedgerRow(0, dates[0].strftime("%Y-%m-%d"), dates[2].strftime("%Y-%m-%d"), ["A"], [1.0], 2.0, 10.0, 1.9, 100.0, 101.9),
-        PortfolioLedgerRow(1, dates[3].strftime("%Y-%m-%d"), dates[5].strftime("%Y-%m-%d"), ["A"], [1.0], 1.0, 10.0, 0.9, 101.9, 102.8),
-        PortfolioLedgerRow(1, dates[4].strftime("%Y-%m-%d"), dates[6].strftime("%Y-%m-%d"), ["A"], [1.0], 3.0, 10.0, 2.9, 102.8, 105.7),
+        PortfolioLedgerRow(0, dates[0].strftime("%Y-%m-%d"), dates[1].strftime("%Y-%m-%d"), dates[2].strftime("%Y-%m-%d"), ["A"], [1.0], 2.0, 10.0, 1.9, 100.0, 101.9),
+        PortfolioLedgerRow(1, dates[3].strftime("%Y-%m-%d"), dates[4].strftime("%Y-%m-%d"), dates[5].strftime("%Y-%m-%d"), ["A"], [1.0], 1.0, 10.0, 0.9, 101.9, 102.8),
+        PortfolioLedgerRow(1, dates[4].strftime("%Y-%m-%d"), dates[5].strftime("%Y-%m-%d"), dates[6].strftime("%Y-%m-%d"), ["A"], [1.0], 3.0, 10.0, 2.9, 102.8, 105.7),
     ]
     test_df = pd.DataFrame({"timestamp": [dates[0], dates[7]], "fold_id": [0, 1]})
 

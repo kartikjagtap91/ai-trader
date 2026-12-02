@@ -37,6 +37,7 @@ class UniverseDownloadReport:
 class PortfolioLedgerRow:
     fold_id: int
     signal_date: str
+    entry_date: str
     exit_date: str
     selected_symbols: List[str]
     weights: List[float]
@@ -69,6 +70,8 @@ class PortfolioSimResult:
     avg_turnover: float
     avg_exposure_pct: float
     total_txn_costs_inr: float
+    skipped_incomplete_signals: int = 0
+    skipped_reasons: List[str] = field(default_factory=list)
     ledger: List[PortfolioLedgerRow] = field(default_factory=list)
 
 
@@ -77,7 +80,12 @@ class NiftyBenchmarkResult:
     rebal_aligned_return_pct: float
     continuous_buy_hold_pct: float
     periods_matched: int
+    total_periods: int = 0
+    coverage_ratio: float = 0.0
     missing_dates: List[str] = field(default_factory=list)
+    missing_signal_dates: List[str] = field(default_factory=list)
+    missing_entry_dates: List[str] = field(default_factory=list)
+    missing_exit_dates: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -276,7 +284,7 @@ def simulate_non_overlapping_portfolio(
 ) -> PortfolioSimResult:
     """Simulate non-overlapping equal-weight rebalancing strictly within each fold with full ledger."""
     empty_res = PortfolioSimResult(
-        label, top_k or 0, horizon, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, []
+        label, top_k or 0, horizon, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, [], []
     )
     if test_df.empty:
         return empty_res
@@ -292,7 +300,10 @@ def simulate_non_overlapping_portfolio(
     turnovers: List[float] = []
     exposures: List[float] = []
     ledger: List[PortfolioLedgerRow] = []
+    skipped_incomplete = 0
+    skipped_reasons: List[str] = []
     prev_syms: set = set()
+    prev_exit_dt: Optional[pd.Timestamp] = None
     total_costs = 0.0
     num_trades = 0
 
@@ -301,11 +312,29 @@ def simulate_non_overlapping_portfolio(
         unique_dates = np.sort(fold_df["timestamp"].unique())
         idx = 0
         while idx < len(unique_dates):
-            sig_dt = unique_dates[idx]
-            exit_idx = min(idx + horizon, len(unique_dates) - 1)
-            exit_dt = unique_dates[exit_idx]
+            sig_dt = pd.Timestamp(unique_dates[idx])
+            entry_idx = idx + 1
+            exit_idx = idx + horizon
 
-            day_slice = fold_df[fold_df["timestamp"] == sig_dt].dropna(subset=[ret_col])
+            # Never clip incomplete holding periods at fold boundaries
+            if entry_idx >= len(unique_dates) or exit_idx >= len(unique_dates):
+                skipped_incomplete += 1
+                skipped_reasons.append(
+                    f"Fold {fold_id} signal {sig_dt.strftime('%Y-%m-%d')}: "
+                    f"T+{horizon} exit lies outside fold boundary (need idx {exit_idx} < {len(unique_dates)})."
+                )
+                break
+
+            entry_dt = pd.Timestamp(unique_dates[entry_idx])
+            exit_dt = pd.Timestamp(unique_dates[exit_idx])
+
+            # Execution-date integrity checks
+            if not (sig_dt < entry_dt <= exit_dt):
+                raise RuntimeError(f"Execution date ordering violated: {sig_dt} < {entry_dt} <= {exit_dt}")
+            if prev_exit_dt is not None and entry_dt <= prev_exit_dt:
+                raise RuntimeError(f"Overlapping invested period detected: entry {entry_dt} <= prev_exit {prev_exit_dt}")
+
+            day_slice = fold_df[fold_df["timestamp"] == unique_dates[idx]].dropna(subset=[ret_col])
             if day_slice.empty:
                 idx += horizon
                 continue
@@ -338,12 +367,14 @@ def simulate_non_overlapping_portfolio(
             exposures.append(100.0)
             eq_curve.append(capital)
             period_net_rets.append(avg_net)
+            prev_exit_dt = exit_dt
 
             ledger.append(
                 PortfolioLedgerRow(
                     fold_id=int(fold_id),
-                    signal_date=pd.to_datetime(sig_dt).strftime("%Y-%m-%d"),
-                    exit_date=pd.to_datetime(exit_dt).strftime("%Y-%m-%d"),
+                    signal_date=sig_dt.strftime("%Y-%m-%d"),
+                    entry_date=entry_dt.strftime("%Y-%m-%d"),
+                    exit_date=exit_dt.strftime("%Y-%m-%d"),
                     selected_symbols=syms,
                     weights=weights,
                     gross_return_pct=round(avg_gross * 100.0, 3),
@@ -356,6 +387,8 @@ def simulate_non_overlapping_portfolio(
             idx += horizon
 
     if not period_net_rets:
+        empty_res.skipped_incomplete_signals = skipped_incomplete
+        empty_res.skipped_reasons = skipped_reasons
         return empty_res
 
     eq_arr = np.array(eq_curve, dtype=float)
@@ -387,6 +420,8 @@ def simulate_non_overlapping_portfolio(
         avg_turnover=round(float(np.mean(turnovers)) if turnovers else 1.0, 3),
         avg_exposure_pct=round(float(np.mean(exposures)) if exposures else 0.0, 1),
         total_txn_costs_inr=round(total_costs, 2),
+        skipped_incomplete_signals=skipped_incomplete,
+        skipped_reasons=skipped_reasons,
         ledger=ledger,
     )
 
@@ -397,10 +432,10 @@ def compute_nifty_aligned_benchmarks(
     nifty_df: Optional[pd.DataFrame],
     horizon: int,
 ) -> NiftyBenchmarkResult:
-    """Compute (1) T+1 Open to T+H Close NIFTY return aligned to ML ledger dates, and
-    (2) continuous Close-to-Close NIFTY Buy & Hold across the full unseen test span (including fold gaps)."""
+    """Compute (1) exact T+1 Open to T+H Close NIFTY return aligned to ML ledger dates (never substituting
+    missing exit dates), and (2) continuous Close-to-Close NIFTY Buy & Hold across full test span."""
     if nifty_df is None or nifty_df.empty or test_df.empty:
-        return NiftyBenchmarkResult(0.0, 0.0, 0, [])
+        return NiftyBenchmarkResult(0.0, 0.0, 0, len(ledger), 0.0, [], [], [], [])
 
     n_work = (
         standardize_ohlcv_df(nifty_df, "^NSEI", "nifty")
@@ -411,28 +446,43 @@ def compute_nifty_aligned_benchmarks(
     n_work = n_work.drop_duplicates(subset=["date_str"]).reset_index(drop=True)
     date_to_idx = {d: i for i, d in enumerate(n_work["date_str"])}
 
-    # 1. Rebalance-aligned T+1 Open to T+H Close (identical signal & exit dates as ML ledger)
     comp_aligned = 1.0
     matched = 0
-    missing_dates: List[str] = []
+    missing_sig: List[str] = []
+    missing_entry: List[str] = []
+    missing_exit: List[str] = []
+
     for row in ledger:
         sig_idx = date_to_idx.get(row.signal_date)
-        if sig_idx is None or (sig_idx + 1) >= len(n_work):
-            missing_dates.append(row.signal_date)
+        if sig_idx is None:
+            missing_sig.append(row.signal_date)
             continue
-        entry_open = float(n_work["open"].iloc[sig_idx + 1])
+
+        if row.entry_date:
+            entry_idx = date_to_idx.get(row.entry_date)
+        else:
+            entry_idx = (sig_idx + 1) if (sig_idx + 1) < len(n_work) else None
+
+        if entry_idx is None:
+            missing_entry.append(row.entry_date or f"next_after_{row.signal_date}")
+            continue
 
         exit_idx = date_to_idx.get(row.exit_date)
         if exit_idx is None:
-            exit_idx = min(sig_idx + horizon, len(n_work) - 1)
-            missing_dates.append(row.exit_date)
-        exit_close = float(n_work["close"].iloc[exit_idx])
+            # Never silently substitute sig_idx + horizon or count as matched
+            missing_exit.append(row.exit_date)
+            continue
 
+        entry_open = float(n_work["open"].iloc[entry_idx])
+        exit_close = float(n_work["close"].iloc[exit_idx])
         if entry_open > 0:
             comp_aligned *= exit_close / entry_open
             matched += 1
 
-    # 2. Continuous Close-to-Close Buy & Hold across full test span (never omitting fold gaps)
+    all_missing = sorted(set(missing_sig + missing_entry + missing_exit))
+    total_periods = len(ledger)
+    coverage = round((matched / total_periods), 4) if total_periods > 0 else 0.0
+
     first_dt = pd.to_datetime(test_df["timestamp"].min())
     last_dt = pd.to_datetime(test_df["timestamp"].max())
     span = n_work[(n_work["timestamp"] >= first_dt) & (n_work["timestamp"] <= last_dt)]
@@ -443,10 +493,15 @@ def compute_nifty_aligned_benchmarks(
     )
 
     return NiftyBenchmarkResult(
-        rebal_aligned_return_pct=round((comp_aligned - 1.0) * 100.0, 2),
+        rebal_aligned_return_pct=round((comp_aligned - 1.0) * 100.0, 2) if matched > 0 else 0.0,
         continuous_buy_hold_pct=cont_bh,
         periods_matched=matched,
-        missing_dates=sorted(set(missing_dates)),
+        total_periods=total_periods,
+        coverage_ratio=coverage,
+        missing_dates=all_missing,
+        missing_signal_dates=sorted(set(missing_sig)),
+        missing_entry_dates=sorted(set(missing_entry)),
+        missing_exit_dates=sorted(set(missing_exit)),
     )
 
 

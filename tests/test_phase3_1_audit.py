@@ -85,8 +85,8 @@ def test_cache_min_rows_and_stale_rejection():
 
 
 def test_hand_calculated_portfolio_compounding_weights_and_costs():
-    # Construct 4 dates (horizon=2 -> rebalances at idx 0 and idx 2, strictly non-overlapping)
-    dates = pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-05", "2026-01-06"]).tz_localize(IST)
+    # Construct 5 dates (horizon=2 -> rebalances at idx 0 [exit idx 2] and idx 2 [exit idx 4], non-overlapping)
+    dates = pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-05", "2026-01-06", "2026-01-07"]).tz_localize(IST)
     cost_pct = 0.0032
     # Period 1 (idx 0): Stock A net +10% (gross +10.32%), Stock B net +10% -> equal-weight net = +10%
     # Period 2 (idx 2): Stock A net -5% (gross -4.68%), Stock B net -5% -> equal-weight net = -5%
@@ -97,6 +97,9 @@ def test_hand_calculated_portfolio_compounding_weights_and_costs():
         {"timestamp": dates[1], "symbol": "A.NS", "prob_up": 0.9, "target_net_ret_2d": 0.50, "fold_id": 0},
         {"timestamp": dates[2], "symbol": "A.NS", "prob_up": 0.7, "target_net_ret_2d": -0.05, "fold_id": 0},
         {"timestamp": dates[2], "symbol": "B.NS", "prob_up": 0.6, "target_net_ret_2d": -0.05, "fold_id": 0},
+        # Trailing dates inside fold so Period 2's T+2 exit (dates[4]) is complete
+        {"timestamp": dates[3], "symbol": "A.NS", "prob_up": 0.5, "target_net_ret_2d": 0.0, "fold_id": 0},
+        {"timestamp": dates[4], "symbol": "A.NS", "prob_up": 0.5, "target_net_ret_2d": 0.0, "fold_id": 0},
     ]
     df = pd.DataFrame(rows)
     sim = simulate_non_overlapping_portfolio(
