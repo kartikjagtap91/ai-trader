@@ -1,4 +1,4 @@
-"""Phase 3 Strict Out-of-Sample Walk-Forward Validation, Regime Analysis & Portfolio Simulation."""
+"""Phase 3.1 Audited Out-of-Sample Walk-Forward Validator, Ledger Simulator & Calibration Diagnostics."""
 
 from __future__ import annotations
 
@@ -9,17 +9,14 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 from sklearn.isotonic import IsotonicRegression
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import brier_score_loss
 
-from core.data.data_validator import IST
+from core.data.data_validator import IST, standardize_ohlcv_df
 from core.data.market_data_manager import MarketDataManager
-from core.ml.dataset_builder import (
-    DEFAULT_ROUND_TRIP_COST_PCT,
-    FEATURE_COLUMNS,
-    HORIZONS,
-    build_multi_stock_dataset,
-)
+from core.ml.dataset_builder import DEFAULT_ROUND_TRIP_COST_PCT, FEATURE_COLUMNS
 from core.ml.model_comparison import _make_pipeline, get_available_model_specs
-from core.ml.validation import EvaluationReport, evaluate_predictions
+from core.ml.validation import EvaluationReport, _compute_calibration_ece, evaluate_predictions
 
 
 @dataclass
@@ -36,33 +33,63 @@ class UniverseDownloadReport:
 
 
 @dataclass
+class PortfolioLedgerRow:
+    fold_id: int
+    signal_date: str
+    exit_date: str
+    selected_symbols: List[str]
+    weights: List[float]
+    gross_return_pct: float
+    txn_cost_inr: float
+    net_return_pct: float
+    equity_before: float
+    equity_after: float
+
+
+@dataclass
 class PortfolioSimResult:
     label: str
     top_k: int
     horizon: int
     rebalance_count: int
+    profitable_periods: int
+    losing_periods: int
     num_trades: int
     total_return_pct: float
     avg_period_return_pct: float
+    median_period_return_pct: float
+    best_period_return_pct: float
+    worst_period_return_pct: float
+    excl_best3_return_pct: float
+    excl_worst3_return_pct: float
     win_rate_pct: float
     sharpe_ratio: float
     max_drawdown_pct: float
     avg_turnover: float
+    avg_exposure_pct: float
     total_txn_costs_inr: float
+    ledger: List[PortfolioLedgerRow] = field(default_factory=list)
 
 
 @dataclass
 class HorizonOOSReport:
     horizon: int
     selected_model: str
+    selected_calibrator: str
+    calibration_quality: str  # "CALIBRATED" | "LOW_CONFIDENCE" | "UNCALIBRATED"
     n_test_samples: int
     model_comparison: List[EvaluationReport]
     unavailable_models: Dict[str, str]
     unseen_test_report: EvaluationReport
     top5_sim: PortfolioSimResult
     top10_sim: PortfolioSimResult
-    buy_hold_sim: PortfolioSimResult
+    universe_rebal_sim: PortfolioSimResult
     momentum_top5_sim: PortfolioSimResult
+    nifty_passive_return_pct: float
+    no_trade_return_pct: float
+    per_fold_calibration: List[Dict]
+    per_fold_top5: List[Dict]
+    per_year_top5: List[Dict]
     regime_breakdown: List[Dict]
     calibration_bands: List[Dict]
     classification: str  # "PROMISING" | "INCONCLUSIVE" | "UNDERPERFORMING"
@@ -144,11 +171,10 @@ def compute_nifty_regimes(nifty_df: Optional[pd.DataFrame]) -> pd.DataFrame:
         return pd.DataFrame(columns=["timestamp", "trend_regime", "vol_regime"])
 
     if "timestamp" not in nifty_df.columns or "close" not in nifty_df.columns:
-        from core.data.data_validator import standardize_ohlcv_df
-
         work = standardize_ohlcv_df(nifty_df, symbol="^NSEI", source="nifty")
     else:
         work = nifty_df.sort_values("timestamp").copy()
+
     c = work["close"].astype(float)
     sma20 = c.rolling(20).mean()
     sma50 = c.rolling(50).mean()
@@ -212,6 +238,19 @@ def strict_three_way_splits(
     return splits
 
 
+def _compound_excluding_k(rets: np.ndarray, exclude_best: int = 0, exclude_worst: int = 0) -> float:
+    if len(rets) == 0:
+        return 0.0
+    sorted_r = np.sort(rets)
+    if exclude_best > 0 and len(sorted_r) > exclude_best:
+        sorted_r = sorted_r[:-exclude_best]
+    if exclude_worst > 0 and len(sorted_r) > exclude_worst:
+        sorted_r = sorted_r[exclude_worst:]
+    if len(sorted_r) == 0:
+        return 0.0
+    return round(float((np.prod(1.0 + sorted_r) - 1.0) * 100.0), 2)
+
+
 def simulate_non_overlapping_portfolio(
     test_df: pd.DataFrame,
     rank_col: str,
@@ -221,57 +260,94 @@ def simulate_non_overlapping_portfolio(
     initial_capital: float = 1_000_000.0,
     round_trip_cost_pct: float = DEFAULT_ROUND_TRIP_COST_PCT,
 ) -> PortfolioSimResult:
-    """Simulate non-overlapping equal-weight rebalancing every `horizon` trading days."""
+    """Simulate non-overlapping equal-weight rebalancing strictly within each fold with full ledger."""
+    empty_res = PortfolioSimResult(
+        label, top_k or 0, horizon, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, []
+    )
     if test_df.empty:
-        return PortfolioSimResult(label, top_k or 0, horizon, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        return empty_res
 
-    unique_dates = np.sort(test_df["timestamp"].unique())
-    rebal_dates = unique_dates[:: max(1, horizon)]
+    work = test_df.copy()
+    if "fold_id" not in work.columns:
+        work["fold_id"] = 0
 
+    ret_col = f"target_net_ret_{horizon}d"
     capital = initial_capital
     eq_curve = [capital]
-    period_rets: List[float] = []
+    period_net_rets: List[float] = []
     turnovers: List[float] = []
+    exposures: List[float] = []
+    ledger: List[PortfolioLedgerRow] = []
     prev_syms: set = set()
     total_costs = 0.0
     num_trades = 0
-    ret_col = f"target_net_ret_{horizon}d"
 
-    for dt in rebal_dates:
-        day_slice = test_df[test_df["timestamp"] == dt].dropna(subset=[ret_col])
-        if day_slice.empty:
-            continue
+    for fold_id in sorted(work["fold_id"].unique()):
+        fold_df = work[work["fold_id"] == fold_id].sort_values("timestamp")
+        unique_dates = np.sort(fold_df["timestamp"].unique())
+        idx = 0
+        while idx < len(unique_dates):
+            sig_dt = unique_dates[idx]
+            exit_idx = min(idx + horizon, len(unique_dates) - 1)
+            exit_dt = unique_dates[exit_idx]
 
-        if top_k is not None:
-            chosen = day_slice.sort_values(rank_col, ascending=False).head(top_k)
-        else:
-            chosen = day_slice
+            day_slice = fold_df[fold_df["timestamp"] == sig_dt].dropna(subset=[ret_col])
+            if day_slice.empty:
+                idx += horizon
+                continue
 
-        if chosen.empty:
-            continue
+            chosen = day_slice.sort_values(rank_col, ascending=False).head(top_k) if top_k is not None else day_slice
+            if chosen.empty:
+                idx += horizon
+                continue
 
-        curr_syms = set(chosen["symbol"].tolist())
-        if prev_syms:
-            union_sz = max(1, len(prev_syms | curr_syms))
-            turnovers.append(len(prev_syms ^ curr_syms) / union_sz)
-        prev_syms = curr_syms
+            syms = chosen["symbol"].tolist()
+            n_sel = len(syms)
+            weights = [round(1.0 / n_sel, 6)] * n_sel
+            curr_syms = set(syms)
+            if prev_syms:
+                union_sz = max(1, len(prev_syms | curr_syms))
+                turnovers.append(len(prev_syms ^ curr_syms) / union_sz)
+            prev_syms = curr_syms
 
-        # target_net_ret already deducts round_trip_cost_pct
-        avg_net_ret = float(chosen[ret_col].mean())
-        total_costs += capital * round_trip_cost_pct
-        num_trades += len(chosen)
+            # Reconcile gross return, explicit transaction cost, and net return
+            net_rets_arr = chosen[ret_col].astype(float).values
+            gross_rets_arr = net_rets_arr + round_trip_cost_pct
+            avg_gross = float(np.mean(gross_rets_arr))
+            avg_net = avg_gross - round_trip_cost_pct
+            cost_inr = capital * round_trip_cost_pct
+            eq_before = capital
+            capital = capital * (1.0 + avg_net)
 
-        capital = capital * (1.0 + avg_net_ret)
-        eq_curve.append(capital)
-        period_rets.append(avg_net_ret)
+            total_costs += cost_inr
+            num_trades += n_sel
+            exposures.append(100.0)
+            eq_curve.append(capital)
+            period_net_rets.append(avg_net)
 
-    if not period_rets:
-        return PortfolioSimResult(label, top_k or 0, horizon, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            ledger.append(
+                PortfolioLedgerRow(
+                    fold_id=int(fold_id),
+                    signal_date=pd.to_datetime(sig_dt).strftime("%Y-%m-%d"),
+                    exit_date=pd.to_datetime(exit_dt).strftime("%Y-%m-%d"),
+                    selected_symbols=syms,
+                    weights=weights,
+                    gross_return_pct=round(avg_gross * 100.0, 3),
+                    txn_cost_inr=round(cost_inr, 2),
+                    net_return_pct=round(avg_net * 100.0, 3),
+                    equity_before=round(eq_before, 2),
+                    equity_after=round(capital, 2),
+                )
+            )
+            idx += horizon
+
+    if not period_net_rets:
+        return empty_res
 
     eq_arr = np.array(eq_curve, dtype=float)
     peak = np.maximum.accumulate(eq_arr)
     max_dd = float(((eq_arr / peak) - 1.0).min() * 100.0)
-    rets_arr = np.array(period_rets, dtype=float)
+    rets_arr = np.array(period_net_rets, dtype=float)
     periods_per_year = max(1.0, 252.0 / max(1, horizon))
     sharpe = float((rets_arr.mean() / rets_arr.std()) * np.sqrt(periods_per_year)) if len(rets_arr) > 2 and rets_arr.std() > 0 else 0.0
     total_ret_pct = ((capital / initial_capital) - 1.0) * 100.0
@@ -280,16 +356,44 @@ def simulate_non_overlapping_portfolio(
         label=label,
         top_k=top_k or 0,
         horizon=horizon,
-        rebalance_count=len(period_rets),
+        rebalance_count=len(rets_arr),
+        profitable_periods=int((rets_arr > 0).sum()),
+        losing_periods=int((rets_arr <= 0).sum()),
         num_trades=num_trades,
         total_return_pct=round(total_ret_pct, 2),
         avg_period_return_pct=round(float(rets_arr.mean() * 100.0), 3),
+        median_period_return_pct=round(float(np.median(rets_arr) * 100.0), 3),
+        best_period_return_pct=round(float(rets_arr.max() * 100.0), 3),
+        worst_period_return_pct=round(float(rets_arr.min() * 100.0), 3),
+        excl_best3_return_pct=_compound_excluding_k(rets_arr, exclude_best=3),
+        excl_worst3_return_pct=_compound_excluding_k(rets_arr, exclude_worst=3),
         win_rate_pct=round(float((rets_arr > 0).mean() * 100.0), 1),
         sharpe_ratio=round(sharpe, 3),
         max_drawdown_pct=round(max_dd, 2),
         avg_turnover=round(float(np.mean(turnovers)) if turnovers else 1.0, 3),
+        avg_exposure_pct=round(float(np.mean(exposures)) if exposures else 0.0, 1),
         total_txn_costs_inr=round(total_costs, 2),
+        ledger=ledger,
     )
+
+
+def compute_nifty_passive_return(test_df: pd.DataFrame, nifty_df: Optional[pd.DataFrame]) -> float:
+    """Compute true passive NIFTY 50 price return across the exact unseen fold windows."""
+    if nifty_df is None or nifty_df.empty or test_df.empty:
+        return 0.0
+    n_work = standardize_ohlcv_df(nifty_df, "^NSEI", "nifty") if "timestamp" not in nifty_df.columns else nifty_df.sort_values("timestamp")
+    work = test_df.copy()
+    if "fold_id" not in work.columns:
+        work["fold_id"] = 0
+
+    comp = 1.0
+    for fid in sorted(work["fold_id"].unique()):
+        f_ts = work.loc[work["fold_id"] == fid, "timestamp"]
+        s_dt, e_dt = f_ts.min(), f_ts.max()
+        sub = n_work[(n_work["timestamp"] >= s_dt) & (n_work["timestamp"] <= e_dt)]
+        if len(sub) >= 2:
+            comp *= float(sub["close"].iloc[-1]) / float(sub["close"].iloc[0])
+    return round((comp - 1.0) * 100.0, 2)
 
 
 def verify_calibration_bands(y_true: np.ndarray, probs: np.ndarray) -> List[Dict]:
@@ -319,13 +423,19 @@ def verify_calibration_bands(y_true: np.ndarray, probs: np.ndarray) -> List[Dict
     return rows
 
 
+def _fit_platt_calibrator(cal_probs: np.ndarray, y_cal: np.ndarray) -> LogisticRegression:
+    lr = LogisticRegression(C=1.0, solver="lbfgs", max_iter=300)
+    lr.fit(cal_probs.reshape(-1, 1), y_cal)
+    return lr
+
+
 def validate_horizon_oos(
     dataset: pd.DataFrame,
     horizon: int,
     nifty_df: Optional[pd.DataFrame] = None,
     n_folds: int = 3,
 ) -> HorizonOOSReport:
-    """Run strict 3-way OOS validation, baseline comparison, regime slicing & Top-K simulation."""
+    """Run strict 3-way OOS validation, calibrator comparison, ledger simulation & attribution."""
     target_cls = f"target_up_{horizon}d"
     target_reg = f"target_net_ret_{horizon}d"
     work = dataset.dropna(subset=[target_cls, target_reg]).sort_values(["timestamp", "symbol"]).reset_index(drop=True)
@@ -341,15 +451,19 @@ def validate_horizon_oos(
     unseen_probs: List[np.ndarray] = []
     unseen_rets: List[np.ndarray] = []
     fold_selected_models: List[str] = []
+    fold_cal_comparison: List[Dict] = []
+    selected_cal_methods: List[str] = []
 
-    for tr_idx, cal_idx, te_idx in splits:
+    for fold_idx, (tr_idx, cal_idx, te_idx) in enumerate(splits):
         tr = work.iloc[tr_idx]
         cal = work.iloc[cal_idx]
-        te = work.iloc[te_idx]
+        te = work.iloc[te_idx].copy()
+        te["fold_id"] = fold_idx
 
         X_tr, y_tr_cls, y_tr_reg = tr[FEATURE_COLUMNS].values, tr[target_cls].astype(int).values, tr[target_reg].astype(float).values
         X_cal, y_cal_cls = cal[FEATURE_COLUMNS].values, cal[target_cls].astype(int).values
         X_te = te[FEATURE_COLUMNS].values
+        y_te_cls = te[target_cls].astype(int).values
 
         if len(np.unique(y_tr_cls)) < 2 or len(np.unique(y_cal_cls)) < 2:
             continue
@@ -379,21 +493,53 @@ def validate_horizon_oos(
                 best_clf = clf_p
                 best_reg = reg_p
 
-        if best_clf is None or best_reg is None or best_name is None:
+        if best_clf is None or best_reg is None or best_name is None or best_cal_probs is None:
             continue
 
-        # Fit isotonic calibrator ONLY on Cal/Select window (never Test!)
-        iso = IsotonicRegression(out_of_bounds="clip")
-        iso.fit(best_cal_probs, y_cal_cls)
+        # Fit Isotonic and Platt ONLY on Cal window (never Test!)
+        iso = IsotonicRegression(out_of_bounds="clip").fit(best_cal_probs, y_cal_cls)
+        platt = _fit_platt_calibrator(best_cal_probs, y_cal_cls)
+        prior_prob = float(y_cal_cls.mean())
 
-        te_raw_p = best_clf.predict_proba(X_te)[:, 1]
-        te_cal_p = np.clip(iso.predict(te_raw_p), 0.01, 0.99)
+        te_raw_p = np.clip(best_clf.predict_proba(X_te)[:, 1], 0.01, 0.99)
+        te_iso_p = np.clip(iso.predict(te_raw_p), 0.01, 0.99)
+        te_platt_p = np.clip(platt.predict_proba(te_raw_p.reshape(-1, 1))[:, 1], 0.01, 0.99)
+        te_prior_p = np.full(len(y_te_cls), prior_prob)
+
+        # Evaluate calibration methods strictly on unseen test fold for audit reporting
+        cal_metrics = {}
+        for m_lbl, p_arr in [("raw", te_raw_p), ("isotonic", te_iso_p), ("platt", te_platt_p), ("prior", te_prior_p)]:
+            brier_m = round(float(brier_score_loss(y_te_cls, p_arr)), 4)
+            ece_m, _ = _compute_calibration_ece(y_te_cls, p_arr)
+            cal_metrics[f"{m_lbl}_brier"] = brier_m
+            cal_metrics[f"{m_lbl}_ece"] = ece_m
+
+        # Select between Platt & Raw using Cal-window Brier (avoiding Isotonic tail overfitting)
+        cal_platt_brier = float(brier_score_loss(y_cal_cls, platt.predict_proba(best_cal_probs.reshape(-1, 1))[:, 1]))
+        cal_raw_brier = float(brier_score_loss(y_cal_cls, best_cal_probs))
+        if cal_platt_brier <= cal_raw_brier:
+            chosen_p = te_platt_p
+            chosen_cal = "Platt"
+        else:
+            chosen_p = te_raw_p
+            chosen_cal = "Raw"
+
+        fold_cal_comparison.append(
+            {
+                "fold": fold_idx,
+                "model": best_name,
+                "selected_calibrator": chosen_cal,
+                "n_test": len(y_te_cls),
+                **cal_metrics,
+            }
+        )
+
         te_pred_r = best_reg.predict(X_te)
-
         unseen_frames.append(te)
-        unseen_probs.append(te_cal_p)
+        unseen_probs.append(chosen_p)
         unseen_rets.append(te_pred_r)
         fold_selected_models.append(best_name)
+        selected_cal_methods.append(chosen_cal)
 
     if not unseen_frames:
         raise RuntimeError(f"No valid 3-way OOS folds produced for {horizon}d horizon.")
@@ -403,12 +549,17 @@ def validate_horizon_oos(
     rets_all = np.concatenate(unseen_rets)
     test_all["prob_up"] = probs_all
     test_all["pred_ret"] = rets_all
-    test_all["rank_score"] = test_all["prob_up"] * np.maximum(0.001, test_all["pred_ret"] + 0.01)
 
     selected_model = max(set(fold_selected_models), key=fold_selected_models.count)
+    selected_calibrator = max(set(selected_cal_methods), key=selected_cal_methods.count)
     unseen_report = evaluate_predictions(test_all, probs_all, rets_all, horizon=horizon, model_name=selected_model)
 
-    # Aggregate calibration-window model comparison
+    avg_prior_brier = float(np.mean([f["prior_brier"] for f in fold_cal_comparison])) if fold_cal_comparison else 0.25
+    if unseen_report.calibration_ece > 0.05 or unseen_report.brier_score >= avg_prior_brier:
+        cal_quality = "LOW_CONFIDENCE"
+    else:
+        cal_quality = "CALIBRATED"
+
     comp_summary: List[EvaluationReport] = []
     for m_name, reps in model_cal_reports.items():
         if not reps:
@@ -437,13 +588,47 @@ def validate_horizon_oos(
             )
         )
 
-    # Non-overlapping Top-5, Top-10, Buy & Hold, and Momentum simulations on unseen test dates
     top5_sim = simulate_non_overlapping_portfolio(test_all, "prob_up", horizon, top_k=5, label="ML Top-5")
     top10_sim = simulate_non_overlapping_portfolio(test_all, "prob_up", horizon, top_k=10, label="ML Top-10")
-    bh_sim = simulate_non_overlapping_portfolio(test_all, "prob_up", horizon, top_k=None, label="Buy & Hold (Universe)")
+    univ_sim = simulate_non_overlapping_portfolio(
+        test_all, "prob_up", horizon, top_k=None, label="Equal-Weight Universe (Rebalanced)"
+    )
     mom_sim = simulate_non_overlapping_portfolio(test_all, "ret_20d", horizon, top_k=5, label="Momentum Top-5")
+    nifty_passive_ret = compute_nifty_passive_return(test_all, nifty_df)
 
-    # Market regime breakdown
+    # Per-fold and per-year attribution from Top-5 ledger
+    per_fold_top5 = []
+    for fid in sorted(test_all["fold_id"].unique()):
+        f_sim = simulate_non_overlapping_portfolio(
+            test_all[test_all["fold_id"] == fid], "prob_up", horizon, top_k=5, label=f"Fold {fid}"
+        )
+        per_fold_top5.append(
+            {
+                "fold": int(fid),
+                "rebalances": f_sim.rebalance_count,
+                "return_pct": f_sim.total_return_pct,
+                "win_rate_pct": f_sim.win_rate_pct,
+                "sharpe": f_sim.sharpe_ratio,
+                "max_dd_pct": f_sim.max_drawdown_pct,
+            }
+        )
+
+    per_year_top5 = []
+    test_all["year"] = pd.to_datetime(test_all["timestamp"]).dt.year
+    for yr in sorted(test_all["year"].unique()):
+        y_sim = simulate_non_overlapping_portfolio(
+            test_all[test_all["year"] == yr], "prob_up", horizon, top_k=5, label=str(yr)
+        )
+        per_year_top5.append(
+            {
+                "year": int(yr),
+                "rebalances": y_sim.rebalance_count,
+                "return_pct": y_sim.total_return_pct,
+                "win_rate_pct": y_sim.win_rate_pct,
+                "sharpe": y_sim.sharpe_ratio,
+            }
+        )
+
     regime_rows: List[Dict] = []
     reg_df = compute_nifty_regimes(nifty_df)
     if not reg_df.empty:
@@ -470,45 +655,52 @@ def validate_horizon_oos(
 
     cal_bands = verify_calibration_bands(test_all[target_cls].astype(int).values, probs_all)
 
-    # Honest horizon classification
     if len(test_all) < 100 or top5_sim.rebalance_count < 6:
         cls_label = "INCONCLUSIVE"
         reason = f"Insufficient unseen test samples ({len(test_all)}) or rebalances ({top5_sim.rebalance_count})."
     elif (
         top5_sim.total_return_pct > 0
-        and top5_sim.sharpe_ratio > 0.3
-        and (top5_sim.total_return_pct > bh_sim.total_return_pct or top5_sim.sharpe_ratio > bh_sim.sharpe_ratio)
-        and unseen_report.roc_auc >= 0.52
+        and top5_sim.excl_best3_return_pct > 0
+        and top5_sim.sharpe_ratio > 0.5
+        and top5_sim.total_return_pct > nifty_passive_ret
+        and unseen_report.roc_auc >= 0.53
     ):
         cls_label = "PROMISING"
         reason = (
-            f"ML Top-5 achieved {top5_sim.total_return_pct:+.2f}% (Sharpe {top5_sim.sharpe_ratio:.2f}) "
-            f"vs Buy & Hold {bh_sim.total_return_pct:+.2f}% (Sharpe {bh_sim.sharpe_ratio:.2f}) after costs."
+            f"ML Top-5 returned {top5_sim.total_return_pct:+.2f}% (excl. best 3: {top5_sim.excl_best3_return_pct:+.2f}%, "
+            f"Sharpe {top5_sim.sharpe_ratio:.2f}) vs NIFTY 50 Passive {nifty_passive_ret:+.2f}%."
         )
-    elif top5_sim.total_return_pct < 0 and top5_sim.total_return_pct < bh_sim.total_return_pct:
+    elif top5_sim.total_return_pct < 0 and top5_sim.total_return_pct < nifty_passive_ret:
         cls_label = "UNDERPERFORMING"
         reason = (
             f"ML Top-5 returned {top5_sim.total_return_pct:+.2f}% (Sharpe {top5_sim.sharpe_ratio:.2f}), "
-            f"underperforming Buy & Hold ({bh_sim.total_return_pct:+.2f}%) and No-Trade (0.00%) after costs."
+            f"underperforming NIFTY 50 Passive ({nifty_passive_ret:+.2f}%) and No-Trade (0.00%)."
         )
     else:
         cls_label = "INCONCLUSIVE"
         reason = (
-            f"Mixed edge: ML Top-5 {top5_sim.total_return_pct:+.2f}% (Sharpe {top5_sim.sharpe_ratio:.2f}, "
-            f"AUC {unseen_report.roc_auc:.3f}) vs Buy & Hold {bh_sim.total_return_pct:+.2f}%."
+            f"No clear edge: ML Top-5 {top5_sim.total_return_pct:+.2f}% (excl. best 3: {top5_sim.excl_best3_return_pct:+.2f}%, "
+            f"AUC {unseen_report.roc_auc:.3f}) vs NIFTY 50 Passive {nifty_passive_ret:+.2f}%."
         )
 
     return HorizonOOSReport(
         horizon=horizon,
         selected_model=selected_model,
+        selected_calibrator=selected_calibrator,
+        calibration_quality=cal_quality,
         n_test_samples=len(test_all),
         model_comparison=comp_summary,
         unavailable_models=unavailable,
         unseen_test_report=unseen_report,
         top5_sim=top5_sim,
         top10_sim=top10_sim,
-        buy_hold_sim=bh_sim,
+        universe_rebal_sim=univ_sim,
         momentum_top5_sim=mom_sim,
+        nifty_passive_return_pct=nifty_passive_ret,
+        no_trade_return_pct=0.0,
+        per_fold_calibration=fold_cal_comparison,
+        per_fold_top5=per_fold_top5,
+        per_year_top5=per_year_top5,
         regime_breakdown=regime_rows,
         calibration_bands=cal_bands,
         classification=cls_label,

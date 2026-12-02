@@ -8,7 +8,7 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
-from core.data.data_cache import MarketDataCache
+from core.data.data_cache import MarketDataCache, PERIOD_MIN_SPAN_DAYS
 from core.data.data_validator import (
     ValidationReport,
     check_provider_consistency,
@@ -71,9 +71,12 @@ class MarketDataManager:
         """Fetch, cache, and validate standardized OHLCV data across configured providers."""
         warnings: List[str] = []
 
-        # 1. Check fresh cache first (daily vs intraday kept separate)
+        # 1. Check fresh cache first (daily vs intraday kept separate, verifying requested period span)
+        min_span = PERIOD_MIN_SPAN_DAYS.get(period) if interval == "1d" else None
         if cache_ttl_hours is not None and cache_ttl_hours > 0:
-            cached_df, meta = self.cache.read(symbol, interval=interval, ttl_hours=cache_ttl_hours)
+            cached_df, meta = self.cache.read(
+                symbol, interval=interval, ttl_hours=cache_ttl_hours, min_span_days=min_span
+            )
             if cached_df is not None and not cached_df.empty:
                 val = validate_ohlcv(cached_df, symbol=symbol, interval=interval)
                 return MarketDataResponse(
@@ -121,9 +124,9 @@ class MarketDataManager:
         # 4. Persist to Parquet cache (incremental for daily; fresh write for intraday)
         if primary_df is not None and primary_source is not None:
             if interval in {"1d", "1wk", "1mo"}:
-                saved = self.cache.merge_incremental(symbol, interval, primary_df, source=primary_source)
+                saved = self.cache.merge_incremental(symbol, interval, primary_df, source=primary_source, period=period)
             else:
-                saved = self.cache.write(symbol, interval, primary_df, source=primary_source)
+                saved = self.cache.write(symbol, interval, primary_df, source=primary_source, period=period)
             final_val = validate_ohlcv(saved, symbol=symbol, interval=interval)
             return MarketDataResponse(
                 symbol=symbol,
