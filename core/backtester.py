@@ -1,14 +1,15 @@
-"""Historical backtesting engine with realistic Indian brokerage, STT, and slippage."""
+"""Historical backtesting engine with next-session execution, Indian costs, and zero fundamental leakage."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 
 from config import CostConfig, RiskConfig
+from core.fundamentals import get_point_in_time_fundamental_score
 from core.strategy import add_indicators, generate_signal
 
 
@@ -27,6 +28,8 @@ class BacktestResult:
     total_costs_inr: float
     equity_curve: pd.DataFrame
     trades_df: pd.DataFrame
+    execution_mode: str = "next_open"
+    fundamentals_mode: str = "unavailable_pit_neutral"
 
 
 def calculate_indian_txn_cost(
@@ -47,16 +50,33 @@ def calculate_indian_txn_cost(
     return round(brokerage + stt + exch + sebi + gst, 2)
 
 
+def _normalize_for_backtest(df: pd.DataFrame) -> pd.DataFrame:
+    """Accept either legacy TitleCase OHLCV or standardized lowercase schema."""
+    work = df.copy()
+    if "timestamp" in work.columns:
+        work = work.set_index("timestamp")
+    rename_map = {}
+    for col in work.columns:
+        lc = str(col).lower().strip()
+        if lc in {"open", "high", "low", "close", "volume"}:
+            rename_map[col] = lc.capitalize()
+    work = work.rename(columns=rename_map)
+    return work[["Open", "High", "Low", "Close", "Volume"]].sort_index()
+
+
 def run_backtest(
     symbol: str,
     df: pd.DataFrame,
     risk_cfg: RiskConfig = RiskConfig(),
     cost_cfg: CostConfig = CostConfig(),
-    fundamental_score: float = 65.0,
+    fundamental_score: Optional[float] = None,
+    pit_fundamental_records: Optional[List[Dict]] = None,
     use_ml_in_backtest: bool = False,
+    execution_mode: str = "next_open",
 ) -> BacktestResult:
-    """Run bar-by-bar backtest with hard stop-loss, trailing SL, take-profit, and costs."""
-    data = add_indicators(df).dropna().copy()
+    """Run bar-by-bar backtest with next-session Open execution and point-in-time safety."""
+    norm_df = _normalize_for_backtest(df)
+    data = add_indicators(norm_df).dropna(subset=["Open", "High", "Low", "Close", "EMA_50", "ATR_14"]).copy()
     if len(data) < 60:
         raise ValueError(f"Insufficient historical bars for {symbol} ({len(data)} rows).")
 
@@ -71,10 +91,18 @@ def run_backtest(
     cooldown_bars = 0
     total_costs = 0.0
 
+    # Pending order generated at bar T close -> executed at bar T+1 Open
+    pending_order: Optional[dict] = None
+
     equity_rows: List[dict] = []
     trades: List[dict] = []
 
-    # Step through bars; compute signals strictly from history up to index i
+    fundamentals_mode = (
+        "point_in_time"
+        if pit_fundamental_records
+        else ("static_override" if fundamental_score is not None else "unavailable_pit_neutral")
+    )
+
     for i in range(50, len(data)):
         bar = data.iloc[i]
         date = data.index[i]
@@ -87,13 +115,65 @@ def run_backtest(
         if cooldown_bars > 0:
             cooldown_bars -= 1
 
-        # 1. Manage open position (Breakeven Lock + Chandelier Trailing SL + TP)
+        # 0. Execute pending T-1 signal at today's Open (next-session execution)
+        if pending_order is not None:
+            p_action = pending_order["action"]
+            if p_action == "BUY" and shares == 0 and cooldown_bars == 0:
+                exec_px = open_px * (1.0 + cost_cfg.slippage_pct)
+                sl_dist = max(2.2 * pending_order["atr"], exec_px * risk_cfg.default_stop_loss_pct)
+                sl_dist = min(sl_dist, exec_px * 0.08)
+                planned_sl = round(exec_px - sl_dist, 2)
+                planned_tp = round(exec_px * (1.0 + pending_order["upside_pct"] / 100.0), 2)
+
+                risk_per_share = max(exec_px - planned_sl, exec_px * 0.01)
+                max_risk_inr = cash * risk_cfg.max_risk_per_trade_pct
+                qty_by_risk = int(max_risk_inr / risk_per_share)
+                qty_by_cap = int((cash * risk_cfg.max_position_pct) / exec_px)
+                qty = min(qty_by_risk, qty_by_cap)
+
+                if qty > 0:
+                    gross_buy = qty * exec_px
+                    txn_cost = calculate_indian_txn_cost(gross_buy, "BUY", cost_cfg)
+                    if gross_buy + txn_cost <= cash:
+                        cash -= gross_buy + txn_cost
+                        total_costs += txn_cost
+                        shares = qty
+                        entry_price = exec_px
+                        entry_date = date
+                        entry_atr = pending_order["atr"]
+                        stop_loss = planned_sl
+                        take_profit = planned_tp
+                        highest_since_entry = exec_px
+            elif p_action == "SELL" and shares > 0:
+                exit_price = open_px * (1.0 - cost_cfg.slippage_pct)
+                gross_val = shares * exit_price
+                txn_cost = calculate_indian_txn_cost(gross_val, "SELL", cost_cfg)
+                total_costs += txn_cost
+                cash += gross_val - txn_cost
+
+                pnl = (exit_price - entry_price) * shares - txn_cost
+                ret_pct = ((exit_price / entry_price) - 1.0) * 100.0
+                trades.append(
+                    {
+                        "Entry Date": entry_date,
+                        "Exit Date": date,
+                        "Symbol": symbol,
+                        "Qty": shares,
+                        "Entry Price": round(entry_price, 2),
+                        "Exit Price": round(exit_price, 2),
+                        "PnL (INR)": round(pnl, 2),
+                        "Return (%)": round(ret_pct, 2),
+                        "Exit Reason": "AI Signal Exit (Next Open)",
+                    }
+                )
+                shares = 0
+
+            pending_order = None
+
+        # 1. Manage open position intrabar (Breakeven Lock + Chandelier Trailing SL + TP)
         if shares > 0:
             highest_since_entry = max(highest_since_entry, high_px)
-
-            # Lock breakeven once trade moves +1.6 * entry_atr in profit
             breakeven_sl = entry_price * 1.003 if highest_since_entry >= entry_price + 1.6 * entry_atr else 0.0
-            # Chandelier trailing stop: only activates meaningfully once up > 3%
             chandelier_dist = max(2.6 * bar_atr, highest_since_entry * risk_cfg.trailing_stop_pct)
             trailing_sl = highest_since_entry - chandelier_dist
             effective_sl = max(stop_loss, breakeven_sl, trailing_sl)
@@ -106,7 +186,7 @@ def run_backtest(
                 exit_reason = "Breakeven/Trailing Stop" if breakeven_sl > stop_loss else "Stop-Loss"
                 cooldown_bars = 5
             elif high_px >= take_profit:
-                exit_price = take_profit * (1.0 - cost_cfg.slippage_pct)
+                exit_price = max(open_px, take_profit) * (1.0 - cost_cfg.slippage_pct)
                 exit_reason = "Take-Profit Target"
 
             if exit_price is not None:
@@ -132,63 +212,53 @@ def run_backtest(
                 )
                 shares = 0
 
-        # 2. Evaluate new signal at close if flat or check exit signal
+        # 2. Evaluate signal at close of bar i using ONLY history up to bar i
         hist_slice = data.iloc[: i + 1]
+        pit_score = (
+            get_point_in_time_fundamental_score(symbol, date, pit_fundamental_records)
+            if pit_fundamental_records is not None
+            else fundamental_score
+        )
         sig = generate_signal(
             symbol=symbol,
             df=hist_slice,
-            fundamental_score=fundamental_score,
+            fundamental_score=pit_score,
             stop_loss_pct=risk_cfg.default_stop_loss_pct,
             take_profit_pct=risk_cfg.take_profit_pct,
             use_ml=use_ml_in_backtest and (i % 10 == 0),
         )
 
-        if shares == 0 and cooldown_bars == 0 and sig.action == "BUY":
-            # Position sizing: risk-based + max position cap
-            exec_px = close_px * (1.0 + cost_cfg.slippage_pct)
-            risk_per_share = max(exec_px - sig.suggested_stop_loss, exec_px * 0.01)
-            max_risk_inr = cash * risk_cfg.max_risk_per_trade_pct
-            qty_by_risk = int(max_risk_inr / risk_per_share)
-            qty_by_cap = int((cash * risk_cfg.max_position_pct) / exec_px)
-            qty = min(qty_by_risk, qty_by_cap)
-
-            if qty > 0:
-                gross_buy = qty * exec_px
-                txn_cost = calculate_indian_txn_cost(gross_buy, "BUY", cost_cfg)
-                if gross_buy + txn_cost <= cash:
-                    cash -= gross_buy + txn_cost
-                    total_costs += txn_cost
-                    shares = qty
-                    entry_price = exec_px
-                    entry_date = date
-                    entry_atr = bar_atr
-                    stop_loss = sig.suggested_stop_loss
-                    take_profit = sig.suggested_take_profit
-                    highest_since_entry = exec_px
-
-        elif shares > 0 and sig.action == "SELL":
-            exit_price = close_px * (1.0 - cost_cfg.slippage_pct)
-            gross_val = shares * exit_price
-            txn_cost = calculate_indian_txn_cost(gross_val, "SELL", cost_cfg)
-            total_costs += txn_cost
-            cash += gross_val - txn_cost
-
-            pnl = (exit_price - entry_price) * shares - txn_cost
-            ret_pct = ((exit_price / entry_price) - 1.0) * 100.0
-            trades.append(
-                {
-                    "Entry Date": entry_date,
-                    "Exit Date": date,
-                    "Symbol": symbol,
-                    "Qty": shares,
-                    "Entry Price": round(entry_price, 2),
-                    "Exit Price": round(exit_price, 2),
-                    "PnL (INR)": round(pnl, 2),
-                    "Return (%)": round(ret_pct, 2),
-                    "Exit Reason": "AI Signal Exit",
+        if execution_mode == "next_open":
+            if shares == 0 and cooldown_bars == 0 and sig.action == "BUY":
+                pending_order = {
+                    "action": "BUY",
+                    "atr": sig.atr,
+                    "upside_pct": sig.predicted_upside_pct,
                 }
-            )
-            shares = 0
+            elif shares > 0 and sig.action == "SELL":
+                pending_order = {"action": "SELL"}
+        else:
+            # Explicit legacy same-close mode (only if requested)
+            if shares == 0 and cooldown_bars == 0 and sig.action == "BUY":
+                exec_px = close_px * (1.0 + cost_cfg.slippage_pct)
+                risk_per_share = max(exec_px - sig.suggested_stop_loss, exec_px * 0.01)
+                qty = min(
+                    int((cash * risk_cfg.max_risk_per_trade_pct) / risk_per_share),
+                    int((cash * risk_cfg.max_position_pct) / exec_px),
+                )
+                if qty > 0:
+                    gross_buy = qty * exec_px
+                    txn_cost = calculate_indian_txn_cost(gross_buy, "BUY", cost_cfg)
+                    if gross_buy + txn_cost <= cash:
+                        cash -= gross_buy + txn_cost
+                        total_costs += txn_cost
+                        shares = qty
+                        entry_price = exec_px
+                        entry_date = date
+                        entry_atr = bar_atr
+                        stop_loss = sig.suggested_stop_loss
+                        take_profit = sig.suggested_take_profit
+                        highest_since_entry = exec_px
 
         total_equity = cash + shares * close_px
         equity_rows.append({"Date": date, "Equity": round(total_equity, 2), "Close": close_px})
@@ -236,4 +306,6 @@ def run_backtest(
         total_costs_inr=round(total_costs, 2),
         equity_curve=eq_df,
         trades_df=trades_df,
+        execution_mode=execution_mode,
+        fundamentals_mode=fundamentals_mode,
     )

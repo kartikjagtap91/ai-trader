@@ -1,32 +1,33 @@
-"""Market data loader with local caching and offline synthetic fallback."""
+"""Backward-compatible market data loader backed by MarketDataManager."""
 
 from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from pathlib import Path
+from datetime import datetime
 from typing import Optional
 
 import numpy as np
 import pandas as pd
 
-from config import DATA_DIR
-
-CACHE_DIR = DATA_DIR / "cache"
+from core.data.market_data_manager import MarketDataManager
 
 
 @dataclass
 class MarketDataResult:
     symbol: str
     df: pd.DataFrame
-    source: str  # "yfinance" | "cache" | "synthetic"
+    source: str  # e.g. "yfinance" | "cache:yfinance" | "zerodha" | "nse_local" | "synthetic"
 
 
-def _cache_path(symbol: str, period: str, interval: str) -> Path:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in symbol)
-    return CACHE_DIR / f"{safe}_{period}_{interval}.csv"
+_DEFAULT_MANAGER: Optional[MarketDataManager] = None
+
+
+def _get_manager() -> MarketDataManager:
+    global _DEFAULT_MANAGER
+    if _DEFAULT_MANAGER is None:
+        _DEFAULT_MANAGER = MarketDataManager()
+    return _DEFAULT_MANAGER
 
 
 def generate_synthetic_ohlcv(
@@ -47,7 +48,6 @@ def generate_synthetic_ohlcv(
     returns = rng.normal((mu - 0.5 * sigma**2) * dt, sigma * np.sqrt(dt), size=periods)
     close = start_price * np.exp(np.cumsum(returns))
 
-    # Realistic intraday range around close
     spread = rng.uniform(0.004, 0.022, size=periods)
     high = close * (1.0 + spread * rng.uniform(0.3, 1.0, size=periods))
     low = close * (1.0 - spread * rng.uniform(0.3, 1.0, size=periods))
@@ -69,6 +69,27 @@ def generate_synthetic_ohlcv(
     return df
 
 
+def _to_legacy_ohlcv(std_df: pd.DataFrame) -> pd.DataFrame:
+    """Convert canonical lowercase OHLCV schema to legacy TitleCase Date-indexed DataFrame."""
+    work = std_df.copy()
+    ts = pd.to_datetime(work["timestamp"])
+    if ts.dt.tz is not None:
+        ts = ts.dt.tz_localize(None)
+    work.index = ts
+    work.index.name = "Date"
+    out = pd.DataFrame(
+        {
+            "Open": work["open"].astype(float),
+            "High": work["high"].astype(float),
+            "Low": work["low"].astype(float),
+            "Close": work["close"].astype(float),
+            "Volume": work["volume"].fillna(0).astype(float),
+        },
+        index=work.index,
+    )
+    return out
+
+
 def load_ohlcv(
     symbol: str,
     period: str = "2y",
@@ -76,41 +97,22 @@ def load_ohlcv(
     cache_ttl_hours: int = 6,
     allow_synthetic_fallback: bool = True,
 ) -> MarketDataResult:
-    """Load OHLCV DataFrame for an NSE symbol or index, using cache -> yfinance -> synthetic."""
-    cache_file = _cache_path(symbol, period, interval)
-
-    if cache_file.exists():
-        mtime = datetime.fromtimestamp(cache_file.stat().st_mtime)
-        if datetime.now() - mtime < timedelta(hours=cache_ttl_hours):
-            df = pd.read_csv(cache_file, index_col=0, parse_dates=True)
-            if not df.empty and {"Open", "High", "Low", "Close", "Volume"}.issubset(df.columns):
-                return MarketDataResult(symbol=symbol, df=df, source="cache")
-
+    """Load OHLCV DataFrame via MarketDataManager, returning legacy TitleCase format."""
+    mgr = _get_manager()
     try:
-        import yfinance as yf
-
-        ticker = yf.Ticker(symbol)
-        df = ticker.history(period=period, interval=interval, auto_adjust=True)
-        if df is not None and not df.empty:
-            cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]
-            df = df[cols].dropna()
-            if df.index.tz is not None:
-                df.index = df.index.tz_localize(None)
-            df.to_csv(cache_file)
-            return MarketDataResult(symbol=symbol, df=df, source="yfinance")
+        resp = mgr.get_ohlcv(
+            symbol=symbol,
+            period=period,
+            interval=interval,
+            cache_ttl_hours=float(cache_ttl_hours) if cache_ttl_hours > 0 else None,
+            allow_stale_cache=True,
+        )
+        return MarketDataResult(symbol=symbol, df=_to_legacy_ohlcv(resp.df), source=resp.source)
     except Exception:
-        pass
-
-    if cache_file.exists():
-        df = pd.read_csv(cache_file, index_col=0, parse_dates=True)
-        if not df.empty:
-            return MarketDataResult(symbol=symbol, df=df, source="cache")
-
-    if allow_synthetic_fallback:
-        df = generate_synthetic_ohlcv(symbol=symbol)
-        return MarketDataResult(symbol=symbol, df=df, source="synthetic")
-
-    raise RuntimeError(f"Unable to fetch market data for {symbol}")
+        if allow_synthetic_fallback:
+            df = generate_synthetic_ohlcv(symbol=symbol)
+            return MarketDataResult(symbol=symbol, df=df, source="synthetic")
+        raise
 
 
 def get_latest_price(symbol: str, allow_synthetic_fallback: bool = True) -> tuple[float, str]:

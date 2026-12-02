@@ -239,3 +239,49 @@ def analyze_fundamentals(symbol: str) -> FundamentalReport:
             red_flags=["Fundamental data unavailable offline; using neutral baseline"],
             source="unavailable",
         )
+
+
+def get_point_in_time_fundamental_score(
+    symbol: str,
+    as_of_date: object,
+    pit_records: Optional[List[Dict]] = None,
+) -> Optional[float]:
+    """Return a point-in-time fundamental score strictly on or before `as_of_date`.
+
+    If no dated historical fundamental records are available, returns None so backtests
+    never leak today's financial ratios into the past.
+    """
+    if not pit_records:
+        return None
+
+    as_of_ts = pd.to_datetime(as_of_date)
+    eligible = []
+    for rec in pit_records:
+        if rec.get("symbol", symbol) != symbol:
+            continue
+        pub_raw = rec.get("published_date")
+        if pub_raw is None:
+            continue
+        pub_ts = pd.to_datetime(pub_raw)
+        if pub_ts <= as_of_ts:
+            eligible.append((pub_ts, rec))
+
+    if not eligible:
+        return None
+
+    eligible.sort(key=lambda x: x[0])
+    latest_rec = eligible[-1][1]
+    if "health_score" in latest_rec and latest_rec["health_score"] is not None:
+        return float(latest_rec["health_score"])
+
+    score, _, _, _ = _score_fundamentals(
+        roe_pct=latest_rec.get("roe_pct"),
+        debt_to_equity=latest_rec.get("debt_to_equity"),
+        current_ratio=latest_rec.get("current_ratio"),
+        profit_margin_pct=latest_rec.get("profit_margin_pct"),
+        operating_cashflow_cr=latest_rec.get("operating_cashflow_cr"),
+        free_cashflow_cr=latest_rec.get("free_cashflow_cr"),
+        pe_ratio=latest_rec.get("pe_ratio"),
+        revenue_growth_pct=latest_rec.get("revenue_growth_pct"),
+    )
+    return score

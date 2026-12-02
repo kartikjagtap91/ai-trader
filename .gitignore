@@ -8,3 +8,6 @@ data/cache/
 data/*.db
 data/nse_equity_master.csv
 *.log
+
+# Local market data cache
+data/parquet_cache/

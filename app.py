@@ -627,15 +627,19 @@ with tab_bt:
     if st.button("▶️ Run Historical Backtest", type="primary"):
         with st.spinner(f"Backtesting {bt_sym} over {bt_period}..."):
             bt_md = load_ohlcv(bt_sym, period=bt_period, interval="1d")
-            bt_fund = analyze_fundamentals(bt_sym)
             res = run_backtest(
                 symbol=bt_sym,
                 df=bt_md.df,
                 risk_cfg=risk_cfg,
                 cost_cfg=CostConfig(),
-                fundamental_score=bt_fund.health_score,
+                fundamental_score=None,  # Prevent leaking today's fundamentals into historical trades
                 use_ml_in_backtest=use_ml_bt,
+                execution_mode="next_open",
             )
+        st.caption(
+            f"Execution: **{res.execution_mode}** (T+1 Open) | "
+            f"Historical Fundamentals: **{res.fundamentals_mode}** (no future ratio leakage)"
+        )
 
         b1, b2, b3, b4, b5, b6 = st.columns(6)
         b1.metric("Final Capital", f"₹{res.final_capital:,.0f}", f"{res.total_return_pct:+.2f}%")

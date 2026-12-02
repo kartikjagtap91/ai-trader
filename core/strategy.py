@@ -18,7 +18,7 @@ class TradeSignal:
     confidence: float  # 0 to 100
     ml_up_prob: float  # 0 to 1
     predicted_upside_pct: float  # dynamic ML-predicted 20d upside %
-    fundamental_score: float  # 0 to 100
+    fundamental_score: Optional[float]  # 0 to 100, or None if unavailable point-in-time
     atr: float
     suggested_stop_loss: float
     suggested_take_profit: float
@@ -125,7 +125,7 @@ def _compute_ml_predictions(feat_df: pd.DataFrame, cls_horizon: int = 5, reg_hor
 def generate_signal(
     symbol: str,
     df: pd.DataFrame,
-    fundamental_score: float = 60.0,
+    fundamental_score: Optional[float] = 60.0,
     stop_loss_pct: float = 0.05,
     take_profit_pct: float = 0.14,
     use_ml: bool = True,
@@ -192,8 +192,10 @@ def generate_signal(
         score += 5
         rationale.append(f"Volume support ({vol_ratio:.2f}x 20-day avg)")
 
-    # 4. Fundamental quality filter
-    if fundamental_score >= 70:
+    # 4. Fundamental quality filter (skip cleanly if point-in-time score is unavailable)
+    if fundamental_score is None:
+        rationale.append("Historical fundamentals unavailable (point-in-time neutral)")
+    elif fundamental_score >= 70:
         score += 8
         rationale.append(f"Strong balance sheet (Score {fundamental_score:.0f}/100)")
     elif fundamental_score < 45:
@@ -219,7 +221,8 @@ def generate_signal(
     confidence = max(0.0, min(100.0, round(score, 1)))
 
     # Strict entry: require UPTREND + healthy RSI + high confidence
-    if regime == "UPTREND" and rsi <= 68 and confidence >= 68 and fundamental_score >= 45:
+    fund_ok = (fundamental_score is None) or (fundamental_score >= 45)
+    if regime == "UPTREND" and rsi <= 68 and confidence >= 68 and fund_ok:
         action = "BUY"
     elif regime == "DOWNTREND" and confidence <= 34:
         action = "SELL"
