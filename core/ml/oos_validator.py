@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from scipy.stats import spearmanr
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import brier_score_loss
@@ -72,10 +73,19 @@ class PortfolioSimResult:
 
 
 @dataclass
+class NiftyBenchmarkResult:
+    rebal_aligned_return_pct: float
+    continuous_buy_hold_pct: float
+    periods_matched: int
+    missing_dates: List[str] = field(default_factory=list)
+
+
+@dataclass
 class HorizonOOSReport:
     horizon: int
     selected_model: str
     selected_calibrator: str
+    rank_by_used: str
     calibration_quality: str  # "CALIBRATED" | "LOW_CONFIDENCE" | "UNCALIBRATED"
     n_test_samples: int
     model_comparison: List[EvaluationReport]
@@ -83,9 +93,13 @@ class HorizonOOSReport:
     unseen_test_report: EvaluationReport
     top5_sim: PortfolioSimResult
     top10_sim: PortfolioSimResult
+    raw_top5_sim: PortfolioSimResult
+    platt_top5_sim: PortfolioSimResult
     universe_rebal_sim: PortfolioSimResult
     momentum_top5_sim: PortfolioSimResult
-    nifty_passive_return_pct: float
+    nifty_passive_return_pct: float  # alias for rebal_aligned_return_pct (T+1 Open to T+H Close)
+    nifty_continuous_buy_hold_pct: float
+    nifty_missing_dates: List[str]
     no_trade_return_pct: float
     per_fold_calibration: List[Dict]
     per_fold_top5: List[Dict]
@@ -377,23 +391,80 @@ def simulate_non_overlapping_portfolio(
     )
 
 
+def compute_nifty_aligned_benchmarks(
+    ledger: List[PortfolioLedgerRow],
+    test_df: pd.DataFrame,
+    nifty_df: Optional[pd.DataFrame],
+    horizon: int,
+) -> NiftyBenchmarkResult:
+    """Compute (1) T+1 Open to T+H Close NIFTY return aligned to ML ledger dates, and
+    (2) continuous Close-to-Close NIFTY Buy & Hold across the full unseen test span (including fold gaps)."""
+    if nifty_df is None or nifty_df.empty or test_df.empty:
+        return NiftyBenchmarkResult(0.0, 0.0, 0, [])
+
+    n_work = (
+        standardize_ohlcv_df(nifty_df, "^NSEI", "nifty")
+        if "timestamp" not in nifty_df.columns
+        else nifty_df.sort_values("timestamp").copy()
+    )
+    n_work["date_str"] = pd.to_datetime(n_work["timestamp"]).dt.strftime("%Y-%m-%d")
+    n_work = n_work.drop_duplicates(subset=["date_str"]).reset_index(drop=True)
+    date_to_idx = {d: i for i, d in enumerate(n_work["date_str"])}
+
+    # 1. Rebalance-aligned T+1 Open to T+H Close (identical signal & exit dates as ML ledger)
+    comp_aligned = 1.0
+    matched = 0
+    missing_dates: List[str] = []
+    for row in ledger:
+        sig_idx = date_to_idx.get(row.signal_date)
+        if sig_idx is None or (sig_idx + 1) >= len(n_work):
+            missing_dates.append(row.signal_date)
+            continue
+        entry_open = float(n_work["open"].iloc[sig_idx + 1])
+
+        exit_idx = date_to_idx.get(row.exit_date)
+        if exit_idx is None:
+            exit_idx = min(sig_idx + horizon, len(n_work) - 1)
+            missing_dates.append(row.exit_date)
+        exit_close = float(n_work["close"].iloc[exit_idx])
+
+        if entry_open > 0:
+            comp_aligned *= exit_close / entry_open
+            matched += 1
+
+    # 2. Continuous Close-to-Close Buy & Hold across full test span (never omitting fold gaps)
+    first_dt = pd.to_datetime(test_df["timestamp"].min())
+    last_dt = pd.to_datetime(test_df["timestamp"].max())
+    span = n_work[(n_work["timestamp"] >= first_dt) & (n_work["timestamp"] <= last_dt)]
+    cont_bh = (
+        round(((float(span["close"].iloc[-1]) / float(span["close"].iloc[0])) - 1.0) * 100.0, 2)
+        if len(span) >= 2
+        else 0.0
+    )
+
+    return NiftyBenchmarkResult(
+        rebal_aligned_return_pct=round((comp_aligned - 1.0) * 100.0, 2),
+        continuous_buy_hold_pct=cont_bh,
+        periods_matched=matched,
+        missing_dates=sorted(set(missing_dates)),
+    )
+
+
 def compute_nifty_passive_return(test_df: pd.DataFrame, nifty_df: Optional[pd.DataFrame]) -> float:
-    """Compute true passive NIFTY 50 price return across the exact unseen fold windows."""
+    """Backward-compatible wrapper returning continuous NIFTY Close-to-Close across full test span."""
     if nifty_df is None or nifty_df.empty or test_df.empty:
         return 0.0
-    n_work = standardize_ohlcv_df(nifty_df, "^NSEI", "nifty") if "timestamp" not in nifty_df.columns else nifty_df.sort_values("timestamp")
-    work = test_df.copy()
-    if "fold_id" not in work.columns:
-        work["fold_id"] = 0
-
-    comp = 1.0
-    for fid in sorted(work["fold_id"].unique()):
-        f_ts = work.loc[work["fold_id"] == fid, "timestamp"]
-        s_dt, e_dt = f_ts.min(), f_ts.max()
-        sub = n_work[(n_work["timestamp"] >= s_dt) & (n_work["timestamp"] <= e_dt)]
-        if len(sub) >= 2:
-            comp *= float(sub["close"].iloc[-1]) / float(sub["close"].iloc[0])
-    return round((comp - 1.0) * 100.0, 2)
+    n_work = (
+        standardize_ohlcv_df(nifty_df, "^NSEI", "nifty")
+        if "timestamp" not in nifty_df.columns
+        else nifty_df.sort_values("timestamp")
+    )
+    first_dt = pd.to_datetime(test_df["timestamp"].min())
+    last_dt = pd.to_datetime(test_df["timestamp"].max())
+    sub = n_work[(n_work["timestamp"] >= first_dt) & (n_work["timestamp"] <= last_dt)]
+    if len(sub) < 2:
+        return 0.0
+    return round(((float(sub["close"].iloc[-1]) / float(sub["close"].iloc[0])) - 1.0) * 100.0, 2)
 
 
 def verify_calibration_bands(y_true: np.ndarray, probs: np.ndarray) -> List[Dict]:
@@ -434,8 +505,9 @@ def validate_horizon_oos(
     horizon: int,
     nifty_df: Optional[pd.DataFrame] = None,
     n_folds: int = 3,
+    rank_by: str = "auto",  # "auto" | "raw" | "calibrated"
 ) -> HorizonOOSReport:
-    """Run strict 3-way OOS validation, calibrator comparison, ledger simulation & attribution."""
+    """Run strict 3-way OOS validation, calibrator & Platt-slope audit, ledger sim & attribution."""
     target_cls = f"target_up_{horizon}d"
     target_reg = f"target_net_ret_{horizon}d"
     work = dataset.dropna(subset=[target_cls, target_reg]).sort_values(["timestamp", "symbol"]).reset_index(drop=True)
@@ -449,10 +521,14 @@ def validate_horizon_oos(
 
     unseen_frames: List[pd.DataFrame] = []
     unseen_probs: List[np.ndarray] = []
+    unseen_raw_probs: List[np.ndarray] = []
+    unseen_platt_probs: List[np.ndarray] = []
+    unseen_rank_probs: List[np.ndarray] = []
     unseen_rets: List[np.ndarray] = []
     fold_selected_models: List[str] = []
     fold_cal_comparison: List[Dict] = []
     selected_cal_methods: List[str] = []
+    rank_methods_used: List[str] = []
 
     for fold_idx, (tr_idx, cal_idx, te_idx) in enumerate(splits):
         tr = work.iloc[tr_idx]
@@ -514,7 +590,23 @@ def validate_horizon_oos(
             cal_metrics[f"{m_lbl}_brier"] = brier_m
             cal_metrics[f"{m_lbl}_ece"] = ece_m
 
-        # Select between Platt & Raw using Cal-window Brier (avoiding Isotonic tail overfitting)
+        platt_coef = float(platt.coef_[0][0])
+        slope_sign = "positive" if platt_coef > 1e-9 else ("negative" if platt_coef < -1e-9 else "zero")
+        rho, _ = spearmanr(te_raw_p, te_platt_p)
+        rank_corr = round(float(rho), 4) if not np.isnan(rho) else 0.0
+
+        # Check Top-5 symbol overlap between Raw & Platt across fold dates
+        te_tmp = te[["timestamp", "symbol"]].copy()
+        te_tmp["r_p"] = te_raw_p
+        te_tmp["p_p"] = te_platt_p
+        overlaps = []
+        for _, grp in te_tmp.groupby("timestamp"):
+            s_raw = set(grp.sort_values("r_p", ascending=False).head(5)["symbol"])
+            s_platt = set(grp.sort_values("p_p", ascending=False).head(5)["symbol"])
+            overlaps.append(len(s_raw & s_platt))
+        avg_top5_overlap = round(float(np.mean(overlaps)) if overlaps else 0.0, 2)
+
+        # Select probability calibration method using Cal-window Brier
         cal_platt_brier = float(brier_score_loss(y_cal_cls, platt.predict_proba(best_cal_probs.reshape(-1, 1))[:, 1]))
         cal_raw_brier = float(brier_score_loss(y_cal_cls, best_cal_probs))
         if cal_platt_brier <= cal_raw_brier:
@@ -524,11 +616,31 @@ def validate_horizon_oos(
             chosen_p = te_raw_p
             chosen_cal = "Raw"
 
+        # Decoupled ranking: never let a negative Platt slope silently reverse stock rankings
+        if rank_by == "raw":
+            rank_p = te_raw_p
+            rank_used = "raw"
+        elif rank_by == "calibrated":
+            rank_p = chosen_p
+            rank_used = "calibrated"
+        else:
+            if platt_coef > 1e-9 and chosen_cal == "Platt":
+                rank_p = te_platt_p
+                rank_used = "calibrated"
+            else:
+                rank_p = te_raw_p
+                rank_used = "raw"
+
         fold_cal_comparison.append(
             {
                 "fold": fold_idx,
                 "model": best_name,
                 "selected_calibrator": chosen_cal,
+                "rank_by_used": rank_used,
+                "platt_coef": round(platt_coef, 4),
+                "platt_slope_sign": slope_sign,
+                "rank_corr_raw_vs_platt": rank_corr,
+                "avg_top5_overlap": avg_top5_overlap,
                 "n_test": len(y_te_cls),
                 **cal_metrics,
             }
@@ -537,21 +649,32 @@ def validate_horizon_oos(
         te_pred_r = best_reg.predict(X_te)
         unseen_frames.append(te)
         unseen_probs.append(chosen_p)
+        unseen_raw_probs.append(te_raw_p)
+        unseen_platt_probs.append(te_platt_p)
+        unseen_rank_probs.append(rank_p)
         unseen_rets.append(te_pred_r)
         fold_selected_models.append(best_name)
         selected_cal_methods.append(chosen_cal)
+        rank_methods_used.append(rank_used)
 
     if not unseen_frames:
         raise RuntimeError(f"No valid 3-way OOS folds produced for {horizon}d horizon.")
 
     test_all = pd.concat(unseen_frames, ignore_index=True)
     probs_all = np.concatenate(unseen_probs)
+    raw_probs_all = np.concatenate(unseen_raw_probs)
+    platt_probs_all = np.concatenate(unseen_platt_probs)
+    rank_probs_all = np.concatenate(unseen_rank_probs)
     rets_all = np.concatenate(unseen_rets)
     test_all["prob_up"] = probs_all
+    test_all["raw_prob_up"] = raw_probs_all
+    test_all["platt_prob_up"] = platt_probs_all
+    test_all["rank_prob"] = rank_probs_all
     test_all["pred_ret"] = rets_all
 
     selected_model = max(set(fold_selected_models), key=fold_selected_models.count)
     selected_calibrator = max(set(selected_cal_methods), key=selected_cal_methods.count)
+    rank_by_summary = max(set(rank_methods_used), key=rank_methods_used.count)
     unseen_report = evaluate_predictions(test_all, probs_all, rets_all, horizon=horizon, model_name=selected_model)
 
     avg_prior_brier = float(np.mean([f["prior_brier"] for f in fold_cal_comparison])) if fold_cal_comparison else 0.25
@@ -588,19 +711,22 @@ def validate_horizon_oos(
             )
         )
 
-    top5_sim = simulate_non_overlapping_portfolio(test_all, "prob_up", horizon, top_k=5, label="ML Top-5")
-    top10_sim = simulate_non_overlapping_portfolio(test_all, "prob_up", horizon, top_k=10, label="ML Top-10")
+    top5_sim = simulate_non_overlapping_portfolio(test_all, "rank_prob", horizon, top_k=5, label="ML Top-5")
+    top10_sim = simulate_non_overlapping_portfolio(test_all, "rank_prob", horizon, top_k=10, label="ML Top-10")
+    raw_top5_sim = simulate_non_overlapping_portfolio(test_all, "raw_prob_up", horizon, top_k=5, label="Raw Prob Top-5")
+    platt_top5_sim = simulate_non_overlapping_portfolio(test_all, "platt_prob_up", horizon, top_k=5, label="Platt Prob Top-5")
     univ_sim = simulate_non_overlapping_portfolio(
-        test_all, "prob_up", horizon, top_k=None, label="Equal-Weight Universe (Rebalanced)"
+        test_all, "rank_prob", horizon, top_k=None, label="Equal-Weight Universe (Rebalanced)"
     )
     mom_sim = simulate_non_overlapping_portfolio(test_all, "ret_20d", horizon, top_k=5, label="Momentum Top-5")
-    nifty_passive_ret = compute_nifty_passive_return(test_all, nifty_df)
+    nifty_bench = compute_nifty_aligned_benchmarks(top5_sim.ledger, test_all, nifty_df, horizon)
+    nifty_passive_ret = nifty_bench.rebal_aligned_return_pct
 
     # Per-fold and per-year attribution from Top-5 ledger
     per_fold_top5 = []
     for fid in sorted(test_all["fold_id"].unique()):
         f_sim = simulate_non_overlapping_portfolio(
-            test_all[test_all["fold_id"] == fid], "prob_up", horizon, top_k=5, label=f"Fold {fid}"
+            test_all[test_all["fold_id"] == fid], "rank_prob", horizon, top_k=5, label=f"Fold {fid}"
         )
         per_fold_top5.append(
             {
@@ -617,7 +743,7 @@ def validate_horizon_oos(
     test_all["year"] = pd.to_datetime(test_all["timestamp"]).dt.year
     for yr in sorted(test_all["year"].unique()):
         y_sim = simulate_non_overlapping_portfolio(
-            test_all[test_all["year"] == yr], "prob_up", horizon, top_k=5, label=str(yr)
+            test_all[test_all["year"] == yr], "rank_prob", horizon, top_k=5, label=str(yr)
         )
         per_year_top5.append(
             {
@@ -640,7 +766,7 @@ def validate_horizon_oos(
         )
         for col in ["trend_regime", "vol_regime"]:
             for r_val, grp in merged_reg.groupby(col):
-                sim_r = simulate_non_overlapping_portfolio(grp, "prob_up", horizon, top_k=5, label=str(r_val))
+                sim_r = simulate_non_overlapping_portfolio(grp, "rank_prob", horizon, top_k=5, label=str(r_val))
                 regime_rows.append(
                     {
                         "regime_type": col,
@@ -687,6 +813,7 @@ def validate_horizon_oos(
         horizon=horizon,
         selected_model=selected_model,
         selected_calibrator=selected_calibrator,
+        rank_by_used=rank_by_summary,
         calibration_quality=cal_quality,
         n_test_samples=len(test_all),
         model_comparison=comp_summary,
@@ -694,9 +821,13 @@ def validate_horizon_oos(
         unseen_test_report=unseen_report,
         top5_sim=top5_sim,
         top10_sim=top10_sim,
+        raw_top5_sim=raw_top5_sim,
+        platt_top5_sim=platt_top5_sim,
         universe_rebal_sim=univ_sim,
         momentum_top5_sim=mom_sim,
         nifty_passive_return_pct=nifty_passive_ret,
+        nifty_continuous_buy_hold_pct=nifty_bench.continuous_buy_hold_pct,
+        nifty_missing_dates=nifty_bench.missing_dates,
         no_trade_return_pct=0.0,
         per_fold_calibration=fold_cal_comparison,
         per_fold_top5=per_fold_top5,
