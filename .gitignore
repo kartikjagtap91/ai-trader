@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+data/cache/
+data/*.db
+data/nse_equity_master.csv
+*.log
