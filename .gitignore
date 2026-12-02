@@ -6,8 +6,12 @@ venv/
 .env
 data/cache/
 data/parquet_cache/
+data/raw_parquet/
+data/universe/
 data/models/
 data/*.db
+data/*.parquet
+data/*.json
 data/nse_equity_master.csv
 *.log
 

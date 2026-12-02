@@ -10,6 +10,7 @@ import pandas as pd
 from config import DEFAULT_UNIVERSE
 from core.data.data_validator import standardize_ohlcv_df
 from core.data.market_data_manager import MarketDataManager
+from core.data.nse_calendar import NSETradingCalendar
 
 HORIZONS: List[int] = [1, 3, 5, 10, 15, 20, 30]
 FEATURE_VERSION: str = "v2.0.0"
@@ -248,17 +249,14 @@ def build_multi_stock_dataset(
             except Exception:
                 nifty_df = None
 
-    # Build common exchange trading calendar across benchmark + all stock histories
-    cal_set: set = set()
-    if nifty_df is not None and not nifty_df.empty:
-        n_norm = _normalize_input_df(nifty_df, "^NSEI")
-        cal_set.update(pd.to_datetime(n_norm["timestamp"]).dt.strftime("%Y-%m-%d").tolist())
-    for sym, df in stock_dfs.items():
-        if sym.startswith("^") or df is None or df.empty:
-            continue
-        s_norm = _normalize_input_df(df, sym)
-        cal_set.update(pd.to_datetime(s_norm["timestamp"]).dt.strftime("%Y-%m-%d").tolist())
-    exchange_dates = sorted(cal_set)
+    # Build validated NSE trading calendar across benchmark + all stock histories
+    if (nifty_df is not None and not nifty_df.empty) or any(
+        (not k.startswith("^") and v is not None and not v.empty) for k, v in stock_dfs.items()
+    ):
+        cal, _ = NSETradingCalendar.from_market_data(nifty_df=nifty_df, stock_dfs=stock_dfs)
+        exchange_dates = cal.to_date_strings()
+    else:
+        exchange_dates = []
 
     frames: List[pd.DataFrame] = []
     for sym, df in stock_dfs.items():
