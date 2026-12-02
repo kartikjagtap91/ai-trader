@@ -195,3 +195,39 @@ def test_point_in_time_fundamentals_and_txn_costs():
 
     cost = calculate_indian_txn_cost(100_000.0, "BUY", CostConfig(), is_delivery=True)
     assert cost > 100.0  # includes 0.1% STT (100) + brokerage (20) + exchange/SEBI/GST
+
+
+def test_stale_cache_rejection_and_sl_tp_no_future_leak():
+    import json
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cache = MarketDataCache(cache_dir=Path(tmpdir))
+        df_s = generate_synthetic_ohlcv("STALE.NS", periods=30)
+        cache.write("STALE.NS", "1d", df_s, source="mock")
+        meta_p = cache._meta_path("STALE.NS", "1d")
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        meta["cached_at"] = (datetime.now(tz=IST) - timedelta(hours=48)).isoformat(timespec="seconds")
+        meta_p.write_text(json.dumps(meta), encoding="utf-8")
+
+        stale_read, _ = cache.read("STALE.NS", "1d", ttl_hours=6)
+        assert stale_read is None
+
+        mgr = MarketDataManager(
+            cache_dir=Path(tmpdir),
+            yfinance_provider=_MockProvider("yfinance", should_fail=True),
+            zerodha_provider=ZerodhaProvider(),
+        )
+        try:
+            mgr.get_ohlcv("STALE.NS", cache_ttl_hours=6, allow_stale_cache=False)
+            assert False, "Expected RuntimeError when allow_stale_cache=False"
+        except RuntimeError:
+            pass
+
+    # Verify SL & TP are strictly invariant to future bars
+    df = generate_synthetic_ohlcv("SLTP.NS", periods=140)
+    sig_before = generate_signal("SLTP.NS", df.iloc[:101], fundamental_score=None, use_ml=False)
+    df_mut = df.copy()
+    df_mut.iloc[101:, df_mut.columns.get_loc("High")] *= 4.0
+    sig_after = generate_signal("SLTP.NS", df_mut.iloc[:101], fundamental_score=None, use_ml=False)
+    assert sig_before.suggested_stop_loss == sig_after.suggested_stop_loss
+    assert sig_before.suggested_take_profit == sig_after.suggested_take_profit

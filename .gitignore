@@ -5,6 +5,8 @@ __pycache__/
 venv/
 .env
 data/cache/
+data/parquet_cache/
+data/models/
 data/*.db
 data/nse_equity_master.csv
 *.log

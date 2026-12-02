@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
@@ -27,6 +28,7 @@ from core.fno_engine import (
     get_nearest_expiry,
 )
 from core.fundamentals import analyze_fundamentals
+from core.ml import HORIZONS, ModelStore, MultiStockPredictor, RankingConfig
 from core.paper_broker import PaperBroker
 from core.strategy import add_indicators, generate_signal
 from core.universe import load_full_market_universe, screen_all_sectors
@@ -243,11 +245,12 @@ k5.metric(
     f"Daily DD: {summary['daily_drawdown_pct']:.2f}%",
 )
 
-tab_perf, tab_fno, tab_scan, tab_fund, tab_bt = st.tabs(
+tab_perf, tab_fno, tab_scan, tab_ml, tab_fund, tab_bt = st.tabs(
     [
         "💼 Investor Performance & Reserves",
         "⚡ F&O (Nifty / BankNifty / Sensex / FinNifty)",
         "🤖 All-Market Screener & Charts",
+        "🧠 ML Predictions & Ranking",
         "📊 Balance Sheet Analyzer",
         "⏪ Historical Backtester",
     ]
@@ -664,3 +667,111 @@ with tab_bt:
             st.dataframe(res.trades_df, use_container_width=True)
         else:
             st.info("No trades were triggered in this period with current thresholds.")
+
+# ---------------------------------------------------------
+# TAB 6: Multi-Stock Multi-Horizon ML Predictions & Ranking
+# ---------------------------------------------------------
+with tab_ml:
+    st.subheader("🧠 Multi-Stock Multi-Horizon ML Engine (Purged Walk-Forward + Calibrated)")
+    st.caption(
+        "Daily swing & positional models (1d–30d). Intraday predictions are kept strictly separate. "
+        "Models load from saved versioned artifacts without retraining on page refresh."
+    )
+
+    ml_store = ModelStore()
+    ml_predictor = MultiStockPredictor(store=ml_store)
+
+    ml_c1, ml_c2, ml_c3 = st.columns([1, 1, 2])
+    with ml_c1:
+        selected_horizon = st.selectbox("Prediction Horizon (Trading Days)", HORIZONS, index=2)
+    with ml_c2:
+        ml_eval_count = st.selectbox("NSE Stocks to Evaluate", [15, 30, 50], index=1)
+    with ml_c3:
+        train_btn = st.button("🏋️ Train & Compare Models for Selected Horizon", type="secondary")
+
+    ml_universe_syms = [s for s in universe_df["symbol"].tolist() if not s.startswith("^")][:ml_eval_count]
+    ml_sector_map = dict(zip(universe_df["symbol"], universe_df["sector"]))
+
+    if train_btn:
+        with st.spinner(f"Training & running purged walk-forward comparison on {len(ml_universe_syms)} NSE stocks ({selected_horizon}d)..."):
+            try:
+                vers = ml_predictor.train_and_save_horizons(
+                    horizons=[selected_horizon],
+                    symbols=ml_universe_syms,
+                    sector_map=ml_sector_map,
+                    period="3y",
+                    n_splits=4,
+                )
+                st.success(f"Saved model version `{vers[selected_horizon]}` for {selected_horizon}d horizon.")
+            except Exception as exc:
+                st.error(f"Training failed: {exc}")
+
+    saved_horizons = ml_store.list_saved_horizons()
+    if selected_horizon not in saved_horizons:
+        st.info(
+            f"No saved model found for **{selected_horizon}d** horizon yet. "
+            "Click **🏋️ Train & Compare Models for Selected Horizon** above to train and save an artifact."
+        )
+    else:
+        if st.button("🔮 Run Calibrated Stock Ranking (Loaded Model)", type="primary"):
+            with st.spinner(f"Scoring {len(ml_universe_syms)} stocks with saved {selected_horizon}d model..."):
+                try:
+                    out = ml_predictor.predict_horizon(
+                        horizon=selected_horizon,
+                        symbols=ml_universe_syms,
+                        sector_map=ml_sector_map,
+                        period="1y",
+                        ranking_cfg=RankingConfig(),
+                    )
+                    st.session_state[f"ml_out_{selected_horizon}"] = out
+                except Exception as exc:
+                    st.error(f"Prediction failed: {exc}")
+
+        out = st.session_state.get(f"ml_out_{selected_horizon}")
+        _, meta = ml_store.load_latest(selected_horizon)
+        if meta:
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Selected Model", meta.get("best_model_name", "N/A"), meta.get("version", ""))
+            m2.metric("Last Training Date", meta.get("trained_at", "N/A")[:10])
+            m3.metric("Data Freshness", out.data_freshness if out else meta.get("data_max_timestamp", "N/A")[:10])
+            m4.metric("Stocks Evaluated", out.stocks_evaluated if out else meta.get("n_stocks", 0))
+            m5.metric("Model Reliability", f"{meta.get('reliability_score', 0.0):.1f} / 100")
+
+            with st.expander("📊 Out-of-Sample Model Comparison (Purged Walk-Forward)"):
+                rep_df = pd.DataFrame(meta.get("evaluation_reports", []))
+                if not rep_df.empty:
+                    show_cols = [
+                        c for c in [
+                            "model_name", "roc_auc", "pr_auc", "brier_score", "calibration_ece",
+                            "precision", "recall", "f1", "precision_at_5", "precision_at_10",
+                            "avg_selected_net_ret_pct", "win_rate_pct", "sharpe_ratio",
+                            "max_drawdown_pct", "turnover", "buy_and_hold_ret_pct", "momentum_baseline_ret_pct",
+                        ] if c in rep_df.columns
+                    ]
+                    st.dataframe(rep_df[show_cols], use_container_width=True)
+                unavail = meta.get("unavailable_models", {})
+                if unavail:
+                    st.caption(f"Optional models not installed in environment: {unavail}")
+
+        if out is not None:
+            st.write(f"**Ranking Status:** {out.status}")
+            if not out.ranked_df.empty:
+                st.markdown("**Top-Ranked NSE Stocks**")
+                st.dataframe(out.ranked_df, use_container_width=True)
+            else:
+                st.warning(out.status)
+
+            if not out.all_predictions_df.empty:
+                st.subheader("Inspect Individual Stock ML Prediction")
+                insp_sym = st.selectbox(
+                    "Select Evaluated Stock",
+                    out.all_predictions_df["symbol"].tolist(),
+                    key="ml_insp_sym",
+                )
+                row = out.all_predictions_df.loc[out.all_predictions_df["symbol"] == insp_sym].iloc[0]
+                i1, i2, i3, i4, i5 = st.columns(5)
+                i1.metric("Prob Up (Calibrated)", f"{row['prob_up']*100:.1f}%", row["confidence_label"])
+                i2.metric("Expected Net Return", f"{row['expected_return_pct']:+.2f}%")
+                i3.metric("Expected Downside", f"{row['expected_downside_pct']:.2f}%")
+                i4.metric("Risk / Reward", f"{row['risk_reward']:.2f}")
+                i5.metric("Model Reliability", f"{row['model_reliability']:.1f}/100", f"TS: {row['prediction_timestamp']}")
