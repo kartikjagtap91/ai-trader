@@ -417,8 +417,13 @@ def compute_ca_aware_trade_return(
     dividend_events: Optional[Sequence[CorporateActionEvent]] = None,
     split_bonus_events: Optional[Sequence[CorporateActionEvent]] = None,
     cost_pct: float = 0.0,
-) -> Dict[str, float]:
-    """Evaluate a T+1 Open -> T+H Close trade consistently across split/bonus and dividend ex-dates."""
+) -> Dict[str, Any]:
+    """Evaluate T+1 Open -> T+H Close price return separately from dividend-entitled total return.
+
+    Entitlement rule: buying at entry_date Open and exiting at exit_date Close entitles
+    the holder to dividends whose ex_date falls strictly after entry_date and on/before
+    exit_date (entry_date < ex_date <= exit_date), i.e., held overnight into ex_date.
+    """
     adj_df = price_df
     if split_bonus_events:
         adj_df = apply_split_bonus_adjustments(price_df, split_bonus_events).adjusted_df
@@ -432,16 +437,102 @@ def compute_ca_aware_trade_return(
 
     entry_open = float(entry_rows.iloc[0]["open"])
     exit_close = float(exit_rows.iloc[0]["close"])
+    price_ret = (exit_close / entry_open) - 1.0
+
+    adj_close_ret = np.nan
+    if (
+        "adj_close" in work.columns
+        and pd.notna(entry_rows.iloc[0]["adj_close"])
+        and pd.notna(exit_rows.iloc[0]["adj_close"])
+        and float(entry_rows.iloc[0]["adj_close"]) > 0
+    ):
+        adj_close_ret = (float(exit_rows.iloc[0]["adj_close"]) / float(entry_rows.iloc[0]["adj_close"])) - 1.0
+
+    price_state = inspect_price_adjustment_state(adj_df)
+    warnings_list: List[str] = []
+
+    if price_state["is_dividend_adjusted_flag"]:
+        warnings_list.append(
+            "OHLC series is already dividend-adjusted (yfinance_auto_adjusted); "
+            "executable price return and additive dividend total return are unavailable."
+        )
+        return {
+            "entry_open": entry_open,
+            "exit_close": exit_close,
+            "dividend_cash": np.nan,
+            "price_return": price_ret,
+            "dividend_return": np.nan,
+            "total_return_gross": np.nan,
+            "price_return_net": price_ret - cost_pct,
+            "total_return_net": np.nan,
+            "adj_close_return": adj_close_ret,
+            "price_basis": price_state["price_basis"],
+            "total_return_status": "unavailable_dividend_adjusted_ohlc",
+            "warnings": warnings_list,
+        }
+
+    if dividend_events is None:
+        warnings_list.append(
+            "Dividend event data is missing (None); total return marked unavailable rather than assuming zero."
+        )
+        return {
+            "entry_open": entry_open,
+            "exit_close": exit_close,
+            "dividend_cash": np.nan,
+            "price_return": price_ret,
+            "dividend_return": np.nan,
+            "total_return_gross": np.nan,
+            "price_return_net": price_ret - cost_pct,
+            "total_return_net": np.nan,
+            "adj_close_return": adj_close_ret,
+            "price_basis": price_state["price_basis"],
+            "total_return_status": "unavailable_missing_dividend_data",
+            "warnings": warnings_list,
+        }
 
     div_cash = 0.0
-    if dividend_events:
-        for ev in dividend_events:
-            if ev.event_type == "dividend" and ev.reliability_status == "verified" and ev.ex_date and ev.ratio_or_amount:
-                # Entitled to dividend if holding at entry_date <= ex_date <= exit_date
-                if entry_date <= ev.ex_date <= exit_date:
-                    div_cash += float(ev.ratio_or_amount)
+    for ev in dividend_events:
+        if ev.event_type != "dividend":
+            continue
+        if not ev.ex_date:
+            warnings_list.append("Dividend event missing ex_date; cannot verify entitlement.")
+            return {
+                "entry_open": entry_open,
+                "exit_close": exit_close,
+                "dividend_cash": np.nan,
+                "price_return": price_ret,
+                "dividend_return": np.nan,
+                "total_return_gross": np.nan,
+                "price_return_net": price_ret - cost_pct,
+                "total_return_net": np.nan,
+                "adj_close_return": adj_close_ret,
+                "price_basis": price_state["price_basis"],
+                "total_return_status": "unavailable_unverified_dividend",
+                "warnings": warnings_list,
+            }
+        # Entitled only if held overnight into ex_date: entry_date < ex_date <= exit_date
+        if entry_date < ev.ex_date <= exit_date:
+            if ev.reliability_status != "verified" or ev.ratio_or_amount is None or float(ev.ratio_or_amount) < 0:
+                warnings_list.append(
+                    f"Unverified/incomplete dividend on {ev.ex_date} (status={ev.reliability_status}); "
+                    "total return marked unavailable."
+                )
+                return {
+                    "entry_open": entry_open,
+                    "exit_close": exit_close,
+                    "dividend_cash": np.nan,
+                    "price_return": price_ret,
+                    "dividend_return": np.nan,
+                    "total_return_gross": np.nan,
+                    "price_return_net": price_ret - cost_pct,
+                    "total_return_net": np.nan,
+                    "adj_close_return": adj_close_ret,
+                    "price_basis": price_state["price_basis"],
+                    "total_return_status": "unavailable_unverified_dividend",
+                    "warnings": warnings_list,
+                }
+            div_cash += float(ev.ratio_or_amount)
 
-    price_ret = (exit_close / entry_open) - 1.0
     div_ret = div_cash / entry_open
     total_ret_gross = ((exit_close + div_cash) / entry_open) - 1.0
     return {
@@ -453,6 +544,10 @@ def compute_ca_aware_trade_return(
         "total_return_gross": total_ret_gross,
         "price_return_net": price_ret - cost_pct,
         "total_return_net": total_ret_gross - cost_pct,
+        "adj_close_return": adj_close_ret,
+        "price_basis": price_state["price_basis"],
+        "total_return_status": "available",
+        "warnings": warnings_list,
     }
 
 
