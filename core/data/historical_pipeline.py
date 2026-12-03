@@ -201,8 +201,14 @@ def run_resumable_historical_collection(
                 delisting_date=row.get("delisting_date"),
             )
             collected[ys] = cleaned
+            basis_vals = (
+                sorted(set(cleaned["price_basis"].dropna().astype(str).tolist()))
+                if "price_basis" in cleaned.columns
+                else []
+            )
             manifest[ys] = {
                 "source": resp.source,
+                "price_basis": basis_vals[0] if len(basis_vals) == 1 else ("mixed" if len(basis_vals) > 1 else "unknown"),
                 "retrieved_at": datetime.now(tz=IST).isoformat(timespec="seconds"),
                 "rows": len(cleaned),
                 "quality_status": "PENDING_AUDIT",

@@ -10,6 +10,13 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from core.data.data_validator import (
+    PRICE_BASIS_PIPELINE_SPLIT_ADJUSTED,
+    PRICE_BASIS_RAW_UNADJUSTED,
+    PRICE_BASIS_UNKNOWN,
+    PRICE_BASIS_YFINANCE_AUTO,
+    PRICE_BASIS_YFINANCE_SPLIT,
+)
 from core.data.nse_universe_master import KNOWN_NSE_CORPORATE_EVENTS
 
 VALID_EVENT_TYPES = {
@@ -81,6 +88,7 @@ class AdjustmentResult:
     quarantined_events: List[CorporateActionEvent] = field(default_factory=list)
     double_adjustment_prevented: bool = False
     warnings: List[str] = field(default_factory=list)
+    adjustment_status: str = "no_events"
 
 
 class CorporateActionRegistry:
@@ -226,6 +234,19 @@ class CorporateActionRegistry:
 def inspect_price_adjustment_state(df: pd.DataFrame) -> Dict[str, Any]:
     """Inspect whether an OHLCV DataFrame is raw, split-adjusted, or dividend-adjusted."""
     attrs = getattr(df, "attrs", {}) or {}
+    if "price_basis" in df.columns and not df.empty:
+        unique_bases = sorted(set(df["price_basis"].dropna().astype(str).tolist()))
+        price_basis = unique_bases[0] if len(unique_bases) == 1 else ("mixed" if len(unique_bases) > 1 else PRICE_BASIS_UNKNOWN)
+    else:
+        price_basis = str(attrs.get("price_basis", PRICE_BASIS_UNKNOWN))
+
+    already_split = bool(attrs.get("is_split_adjusted", False)) or price_basis in {
+        PRICE_BASIS_YFINANCE_SPLIT,
+        PRICE_BASIS_YFINANCE_AUTO,
+        PRICE_BASIS_PIPELINE_SPLIT_ADJUSTED,
+    }
+    already_div = bool(attrs.get("is_dividend_adjusted", False)) or price_basis == PRICE_BASIS_YFINANCE_AUTO
+
     has_adj_close = "adj_close" in df.columns and df["adj_close"].notna().any()
     adj_diff_days = 0
     max_adj_gap = 0.0
@@ -238,9 +259,11 @@ def inspect_price_adjustment_state(df: pd.DataFrame) -> Dict[str, Any]:
             max_adj_gap = float(ratio_diff.max())
 
     return {
-        "is_split_adjusted_flag": bool(attrs.get("is_split_adjusted", False)),
-        "is_bonus_adjusted_flag": bool(attrs.get("is_bonus_adjusted", False)),
-        "is_dividend_adjusted_flag": bool(attrs.get("is_dividend_adjusted", False)),
+        "price_basis": price_basis,
+        "is_split_adjusted_flag": already_split,
+        "is_bonus_adjusted_flag": bool(attrs.get("is_bonus_adjusted", False)) or price_basis == PRICE_BASIS_PIPELINE_SPLIT_ADJUSTED,
+        "is_dividend_adjusted_flag": already_div,
+        "has_executable_ohlc": False if price_basis == PRICE_BASIS_YFINANCE_AUTO else (True if price_basis != PRICE_BASIS_UNKNOWN and price_basis != "mixed" else None),
         "has_adj_close": bool(has_adj_close),
         "adj_close_diff_days": adj_diff_days,
         "max_adj_close_gap_pct": round(max_adj_gap * 100.0, 4),
@@ -254,17 +277,48 @@ def apply_split_bonus_adjustments(
 ) -> AdjustmentResult:
     """Reproducibly apply verified split/bonus adjustments to OHLC and volume without mutating raw_df."""
     if raw_df is None or raw_df.empty:
-        return AdjustmentResult(adjusted_df=raw_df.copy() if raw_df is not None else pd.DataFrame())
+        return AdjustmentResult(adjusted_df=raw_df.copy() if raw_df is not None else pd.DataFrame(), adjustment_status="empty")
 
     work = raw_df.copy()
     attrs = dict(getattr(raw_df, "attrs", {}) or {})
-    if (attrs.get("is_split_adjusted") or attrs.get("is_bonus_adjusted")) and not allow_already_adjusted:
-        work.attrs = attrs
-        return AdjustmentResult(
-            adjusted_df=work,
-            double_adjustment_prevented=True,
-            warnings=["Input series is already marked split/bonus-adjusted; skipped to prevent double adjustment."],
-        )
+
+    if "price_basis" in work.columns:
+        unique_bases = set(work["price_basis"].dropna().astype(str).tolist())
+    elif attrs.get("price_basis"):
+        unique_bases = {str(attrs["price_basis"])}
+    else:
+        unique_bases = {PRICE_BASIS_UNKNOWN}
+
+    already_split_bases = {
+        PRICE_BASIS_YFINANCE_SPLIT,
+        PRICE_BASIS_YFINANCE_AUTO,
+        PRICE_BASIS_PIPELINE_SPLIT_ADJUSTED,
+    }
+    if not allow_already_adjusted:
+        if (attrs.get("is_split_adjusted") or attrs.get("is_bonus_adjusted")) or any(
+            b in already_split_bases for b in unique_bases
+        ):
+            work.attrs = attrs
+            return AdjustmentResult(
+                adjusted_df=work,
+                double_adjustment_prevented=True,
+                warnings=[
+                    f"Input series is already split/bonus-adjusted (price_basis={sorted(unique_bases)}); "
+                    "refused to prevent double adjustment."
+                ],
+                adjustment_status="refused_already_adjusted",
+            )
+        if unique_bases != {PRICE_BASIS_RAW_UNADJUSTED}:
+            work.attrs = attrs
+            return AdjustmentResult(
+                adjusted_df=work,
+                double_adjustment_prevented=False,
+                warnings=[
+                    f"Input series has non-raw/unknown provenance (price_basis={sorted(unique_bases)}); "
+                    "refused split/bonus adjustment."
+                ],
+                adjustment_status="refused_unknown_provenance",
+            )
 
     ts_dates = pd.to_datetime(work["timestamp"]).dt.tz_localize(None).dt.normalize()
     applied: List[CorporateActionEvent] = []
@@ -295,19 +349,28 @@ def apply_split_bonus_adjustments(
                 work.loc[pre_mask, "volume"] = work.loc[pre_mask, "volume"].astype(float) * mult
         applied.append(ev)
 
+    new_basis = PRICE_BASIS_PIPELINE_SPLIT_ADJUSTED if applied else (
+        next(iter(unique_bases)) if len(unique_bases) == 1 else PRICE_BASIS_UNKNOWN
+    )
+    if applied:
+        work["price_basis"] = PRICE_BASIS_PIPELINE_SPLIT_ADJUSTED
+
     work.attrs = {
         **attrs,
         "raw_preserved": True,
+        "price_basis": new_basis,
         "is_split_adjusted": True if applied or attrs.get("is_split_adjusted") else False,
         "is_bonus_adjusted": True if any(e.event_type == "bonus" for e in applied) or attrs.get("is_bonus_adjusted") else False,
         "is_dividend_adjusted": bool(attrs.get("is_dividend_adjusted", False)),
     }
+    status = "applied" if applied else ("quarantined_all" if quarantined else "no_applicable_events")
     return AdjustmentResult(
         adjusted_df=work,
         applied_events=applied,
         quarantined_events=quarantined,
         double_adjustment_prevented=False,
         warnings=warnings,
+        adjustment_status=status,
     )
 
 

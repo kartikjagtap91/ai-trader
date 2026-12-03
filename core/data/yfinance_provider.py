@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import warnings
+
 import pandas as pd
 
-from core.data.data_validator import standardize_ohlcv_df
+from core.data.data_validator import (
+    PRICE_BASIS_YFINANCE_AUTO,
+    PRICE_BASIS_YFINANCE_SPLIT,
+    standardize_ohlcv_df,
+)
 
 
 class YFinanceProvider:
@@ -30,9 +36,27 @@ class YFinanceProvider:
         ticker = yf.Ticker(symbol)
         # Keep auto_adjust=False when fetching daily so Adj Close corporate-action info is preserved if present
         raw = ticker.history(period=period, interval=interval, auto_adjust=False)
-        if raw is None or raw.empty:
-            raw = ticker.history(period=period, interval=interval, auto_adjust=True)
+        if raw is not None and not raw.empty:
+            return standardize_ohlcv_df(
+                raw,
+                symbol=symbol,
+                source=self.name,
+                price_basis=PRICE_BASIS_YFINANCE_SPLIT,
+            )
+
+        raw = ticker.history(period=period, interval=interval, auto_adjust=True)
         if raw is None or raw.empty:
             raise RuntimeError(f"YFinance returned empty data for {symbol} ({period}, {interval}).")
 
-        return standardize_ohlcv_df(raw, symbol=symbol, source=self.name)
+        warnings.warn(
+            f"{symbol}: auto_adjust=False returned empty; fell back to auto_adjust=True "
+            f"(OHLC is dividend-adjusted, not executable raw/split-only prices).",
+            UserWarning,
+            stacklevel=2,
+        )
+        return standardize_ohlcv_df(
+            raw,
+            symbol=symbol,
+            source=self.name,
+            price_basis=PRICE_BASIS_YFINANCE_AUTO,
+        )

@@ -36,6 +36,7 @@ def _make_synthetic_ohlcv(
             "volume": volumes,
             "symbol": symbol,
             "source": "synthetic",
+            "price_basis": "raw_unadjusted",
         }
     )
 

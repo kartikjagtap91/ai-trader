@@ -10,7 +10,7 @@ from typing import Optional
 import pandas as pd
 
 from config import DATA_DIR
-from core.data.data_validator import IST, standardize_ohlcv_df
+from core.data.data_validator import IST, PRICE_BASIS_UNKNOWN, VALID_PRICE_BASES, standardize_ohlcv_df
 
 PERIOD_MIN_SPAN_DAYS = {
     "5d": 2,
@@ -73,7 +73,12 @@ class MarketDataCache:
             df = pd.read_parquet(data_path, engine="pyarrow")
             if df.empty:
                 return None, meta
-            df = standardize_ohlcv_df(df, symbol=symbol, source=meta.get("source", "cache"))
+            if "price_basis" in df.columns:
+                df = standardize_ohlcv_df(df, symbol=symbol, source=meta.get("source", "cache"))
+            else:
+                meta_basis = meta.get("price_basis")
+                legacy_basis = meta_basis if meta_basis in VALID_PRICE_BASES else PRICE_BASIS_UNKNOWN
+                df = standardize_ohlcv_df(df, symbol=symbol, source=meta.get("source", "cache"), price_basis=legacy_basis)
             if min_rows is not None and len(df) < min_rows:
                 return None, meta
             if min_span_days is not None and len(df) >= 2:
@@ -105,11 +110,19 @@ class MarketDataCache:
         clean.to_parquet(data_path, engine="pyarrow", index=False)
 
         span_days = int((clean["timestamp"].iloc[-1] - clean["timestamp"].iloc[0]).days) if len(clean) >= 2 else 0
+        unique_bases = sorted(set(clean["price_basis"].dropna().astype(str).tolist())) if "price_basis" in clean.columns else []
+        if len(unique_bases) == 1:
+            meta_basis = unique_bases[0]
+        elif len(unique_bases) > 1:
+            meta_basis = "mixed"
+        else:
+            meta_basis = PRICE_BASIS_UNKNOWN
         meta = {
             "symbol": symbol,
             "interval": interval,
             "period": period or "unknown",
             "source": source,
+            "price_basis": meta_basis,
             "cached_at": datetime.now(tz=IST).isoformat(timespec="seconds"),
             "min_timestamp": clean["timestamp"].iloc[0].isoformat(),
             "max_timestamp": clean["timestamp"].iloc[-1].isoformat(),

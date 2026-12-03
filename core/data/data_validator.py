@@ -13,6 +13,19 @@ import pandas as pd
 IST = ZoneInfo("Asia/Kolkata")
 REQUIRED_COLUMNS = ["timestamp", "open", "high", "low", "close", "volume", "symbol", "source"]
 
+PRICE_BASIS_YFINANCE_SPLIT = "yfinance_split_adjusted"
+PRICE_BASIS_YFINANCE_AUTO = "yfinance_auto_adjusted"
+PRICE_BASIS_RAW_UNADJUSTED = "raw_unadjusted"
+PRICE_BASIS_PIPELINE_SPLIT_ADJUSTED = "pipeline_split_adjusted"
+PRICE_BASIS_UNKNOWN = "unknown"
+VALID_PRICE_BASES = {
+    PRICE_BASIS_YFINANCE_SPLIT,
+    PRICE_BASIS_YFINANCE_AUTO,
+    PRICE_BASIS_RAW_UNADJUSTED,
+    PRICE_BASIS_PIPELINE_SPLIT_ADJUSTED,
+    PRICE_BASIS_UNKNOWN,
+}
+
 
 @dataclass
 class ValidationReport:
@@ -36,12 +49,14 @@ def standardize_ohlcv_df(
     source: str,
     deduplicate: bool = True,
     sort_chronologically: bool = True,
+    price_basis: Optional[str] = None,
 ) -> pd.DataFrame:
-    """Convert any provider DataFrame into the canonical 8-column IST OHLCV schema."""
+    """Convert any provider DataFrame into the canonical IST OHLCV schema with persistent price_basis."""
     if df is None or df.empty:
-        return pd.DataFrame(columns=REQUIRED_COLUMNS)
+        return pd.DataFrame(columns=REQUIRED_COLUMNS + ["price_basis"])
 
     work = df.copy()
+    attrs = dict(getattr(df, "attrs", {}) or {})
     if "timestamp" not in work.columns:
         # Handle Date/Datetime index or lowercase/uppercase column names
         lower_map = {str(c).lower().strip(): c for c in work.columns}
@@ -79,7 +94,26 @@ def standardize_ohlcv_df(
     work["symbol"] = symbol
     work["source"] = source
 
-    keep_cols = REQUIRED_COLUMNS + (["adj_close"] if "adj_close" in work.columns else [])
+    has_explicit_basis = (
+        price_basis is not None
+        or "price_basis" in work.columns
+        or attrs.get("price_basis") in VALID_PRICE_BASES
+    )
+    if price_basis is not None:
+        resolved_basis = price_basis if price_basis in VALID_PRICE_BASES else PRICE_BASIS_UNKNOWN
+        work["price_basis"] = resolved_basis
+    elif "price_basis" in work.columns:
+        work["price_basis"] = (
+            work["price_basis"]
+            .astype(str)
+            .where(work["price_basis"].isin(VALID_PRICE_BASES), PRICE_BASIS_UNKNOWN)
+        )
+    else:
+        attr_basis = attrs.get("price_basis")
+        resolved_basis = attr_basis if attr_basis in VALID_PRICE_BASES else PRICE_BASIS_UNKNOWN
+        work["price_basis"] = resolved_basis
+
+    keep_cols = REQUIRED_COLUMNS + (["adj_close"] if "adj_close" in work.columns else []) + (["price_basis"] if has_explicit_basis else [])
     work = work[keep_cols]
 
     if sort_chronologically:
@@ -87,7 +121,28 @@ def standardize_ohlcv_df(
     if deduplicate:
         work = work.drop_duplicates(subset=["timestamp"], keep="last")
 
-    return work.reset_index(drop=True)
+    work = work.reset_index(drop=True)
+    if "price_basis" in work.columns:
+        unique_bases = set(work["price_basis"].dropna().unique().tolist())
+    else:
+        unique_bases = {PRICE_BASIS_UNKNOWN}
+    uniform_basis = next(iter(unique_bases)) if len(unique_bases) == 1 else PRICE_BASIS_UNKNOWN
+    work.attrs = {
+        **attrs,
+        "price_basis": uniform_basis,
+        "is_split_adjusted": uniform_basis in {
+            PRICE_BASIS_YFINANCE_SPLIT,
+            PRICE_BASIS_YFINANCE_AUTO,
+            PRICE_BASIS_PIPELINE_SPLIT_ADJUSTED,
+        },
+        "is_dividend_adjusted": uniform_basis == PRICE_BASIS_YFINANCE_AUTO,
+        "has_executable_ohlc": (
+            False
+            if PRICE_BASIS_YFINANCE_AUTO in unique_bases
+            else (True if uniform_basis in {PRICE_BASIS_RAW_UNADJUSTED, PRICE_BASIS_YFINANCE_SPLIT, PRICE_BASIS_PIPELINE_SPLIT_ADJUSTED} else None)
+        ),
+    }
+    return work
 
 
 def validate_ohlcv(
