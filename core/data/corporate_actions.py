@@ -91,6 +91,19 @@ class AdjustmentResult:
     adjustment_status: str = "no_events"
 
 
+@dataclass(frozen=True)
+class QuarantinedJumpEvent:
+    """Auditable record of a price discontinuity quarantined from ML target windows."""
+
+    symbol: str
+    event_date: str
+    reason: str
+    verification_status: str
+    source: str = ""
+    overnight_return: Optional[float] = None
+    evidence: str = ""
+
+
 class CorporateActionRegistry:
     """In-memory and cacheable registry of corporate actions with conflict detection."""
 
@@ -443,6 +456,72 @@ def compute_ca_aware_trade_return(
     }
 
 
+def detect_quarantined_jumps_for_df(
+    df: pd.DataFrame,
+    symbol: str,
+    registry: Optional[CorporateActionRegistry] = None,
+    overnight_jump_threshold: float = 0.20,
+) -> List[QuarantinedJumpEvent]:
+    """Detect unexplained or unverified overnight discontinuities in a single symbol's OHLCV."""
+    if df is None or df.empty or "open" not in df.columns or "close" not in df.columns:
+        return []
+
+    reg = registry or CorporateActionRegistry.from_known_nse_events()
+    work = df.sort_values("timestamp").reset_index(drop=True)
+    work["trade_date"] = pd.to_datetime(work["timestamp"]).dt.tz_localize(None).dt.strftime("%Y-%m-%d")
+
+    prev_close = work["close"].astype(float).shift(1)
+    overnight_ret = (work["open"].astype(float) / prev_close) - 1.0
+    jump_mask = overnight_ret.abs() > overnight_jump_threshold
+
+    sym_events: Dict[str, List[CorporateActionEvent]] = {}
+    for ev in reg.get_events(symbol):
+        if ev.ex_date:
+            sym_events.setdefault(ev.ex_date, []).append(ev)
+
+    quarantined: List[QuarantinedJumpEvent] = []
+    for idx in work.index[jump_mask.fillna(False)]:
+        td = str(work.loc[idx, "trade_date"])
+        ret_val = float(overnight_ret.loc[idx])
+        vol_ratio = (
+            float(work.loc[idx, "volume"] / work.loc[idx - 1, "volume"])
+            if idx > 0 and "volume" in work.columns and pd.notna(work.loc[idx - 1, "volume"]) and float(work.loc[idx - 1, "volume"]) > 0
+            else None
+        )
+        matched = sym_events.get(td, [])
+        if any(ev.reliability_status == "verified" for ev in matched):
+            # Verified corporate actions are not unexplained discontinuities
+            continue
+
+        if matched:
+            ev = matched[0]
+            quarantined.append(
+                QuarantinedJumpEvent(
+                    symbol=symbol,
+                    event_date=td,
+                    reason=f"Overnight jump ({ret_val:+.2%}) with unverified/conflicting {ev.event_type}",
+                    verification_status=ev.reliability_status,
+                    source=ev.source,
+                    overnight_return=round(ret_val, 4),
+                    evidence=f"volume_ratio={round(vol_ratio, 3) if vol_ratio is not None else 'N/A'}; {ev.notes}".strip("; "),
+                )
+            )
+        else:
+            src = str(work["source"].iloc[0]) if "source" in work.columns and not work.empty else "ohlcv"
+            quarantined.append(
+                QuarantinedJumpEvent(
+                    symbol=symbol,
+                    event_date=td,
+                    reason=f"Unexplained overnight discontinuity ({ret_val:+.2%}) exceeding {overnight_jump_threshold:.0%}",
+                    verification_status="unexplained_discontinuity",
+                    source=src,
+                    overnight_return=round(ret_val, 4),
+                    evidence=f"volume_ratio={round(vol_ratio, 3) if vol_ratio is not None else 'N/A'}",
+                )
+            )
+    return quarantined
+
+
 def audit_historical_corporate_actions(
     raw_dir: Path,
     registry: Optional[CorporateActionRegistry] = None,
@@ -479,6 +558,14 @@ def audit_historical_corporate_actions(
                     symbols_with_adj_diff.append(sym)
                     adj_diff_events += int(len(sig_steps))
 
+        q_jumps = detect_quarantined_jumps_for_df(
+            work,
+            symbol=sym,
+            registry=reg,
+            overnight_jump_threshold=overnight_jump_threshold,
+        )
+        q_dates = {q.event_date: q for q in q_jumps}
+
         prev_close = work["close"].shift(1)
         overnight_ret = (work["open"] / prev_close) - 1.0
         jump_mask = overnight_ret.abs() > overnight_jump_threshold
@@ -501,7 +588,7 @@ def audit_historical_corporate_actions(
                 "matched_status": ev.reliability_status if ev else "unmatched",
             }
             overnight_jumps.append(rec)
-            if ev and ev.reliability_status == "verified":
+            if td not in q_dates:
                 verified_matched += 1
             else:
                 unexplained_jumps.append(rec)

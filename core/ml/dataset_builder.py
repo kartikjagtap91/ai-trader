@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
 
 from config import DEFAULT_UNIVERSE
+from core.data.corporate_actions import (
+    CorporateActionRegistry,
+    QuarantinedJumpEvent,
+    detect_quarantined_jumps_for_df,
+)
 from core.data.data_validator import standardize_ohlcv_df
 from core.data.market_data_manager import MarketDataManager
 from core.data.nse_calendar import NSETradingCalendar
@@ -64,6 +69,9 @@ def compute_stock_features(
     nifty_df: Optional[pd.DataFrame] = None,
     round_trip_cost_pct: float = DEFAULT_ROUND_TRIP_COST_PCT,
     exchange_dates: Optional[List[str]] = None,
+    quarantined_events: Optional[Sequence[QuarantinedJumpEvent]] = None,
+    corporate_action_registry: Optional[CorporateActionRegistry] = None,
+    quarantine_unexplained_jumps: bool = True,
 ) -> pd.DataFrame:
     """Compute strictly past-only features and multi-horizon net-return targets for one stock."""
     work = _normalize_input_df(df, symbol)
@@ -188,29 +196,58 @@ def compute_stock_features(
     work["target_entry_date"] = entry_date_col
     entry_open_arr = np.array(entry_open_vals, dtype=float)
 
+    if quarantined_events is not None:
+        sym_quarantined = [q for q in quarantined_events if q.symbol == symbol]
+    elif quarantine_unexplained_jumps:
+        sym_quarantined = detect_quarantined_jumps_for_df(
+            work,
+            symbol=symbol,
+            registry=corporate_action_registry,
+        )
+    else:
+        sym_quarantined = []
+    q_dates = [q.event_date for q in sym_quarantined]
+    excluded_by_horizon: Dict[int, int] = {}
+
     for h_days in HORIZONS:
         exit_date_col: List[Optional[str]] = []
         exit_close_vals: List[float] = []
-        for sd in sig_dates:
+        quarantine_mask = np.zeros(len(sig_dates), dtype=bool)
+        for i, sd in enumerate(sig_dates):
             p = cal_pos.get(sd)
             if p is not None and (p + h_days) < len(cal_dates):
                 xd = cal_dates[p + h_days]
                 xc = obs_close.get(xd, np.nan)
                 exit_date_col.append(xd)
                 exit_close_vals.append(xc)
+                ed = entry_date_col[i]
+                if ed is not None and q_dates and any(ed < qd <= xd for qd in q_dates):
+                    quarantine_mask[i] = True
             else:
                 exit_date_col.append(None)
                 exit_close_vals.append(np.nan)
 
         exit_close_arr = np.array(exit_close_vals, dtype=float)
-        valid_mask = np.isfinite(entry_open_arr) & (entry_open_arr > 0) & np.isfinite(exit_close_arr) & (exit_close_arr > 0)
+        valid_mask = (
+            np.isfinite(entry_open_arr)
+            & (entry_open_arr > 0)
+            & np.isfinite(exit_close_arr)
+            & (exit_close_arr > 0)
+            & (~quarantine_mask)
+        )
         net_ret_arr = np.where(valid_mask, (exit_close_arr / entry_open_arr) - 1.0 - round_trip_cost_pct, np.nan)
 
         work[f"target_exit_date_{h_days}d"] = exit_date_col
         work[f"target_net_ret_{h_days}d"] = net_ret_arr
         work[f"target_up_{h_days}d"] = np.where(valid_mask, (net_ret_arr > 0.0).astype(float), np.nan)
+        excluded_by_horizon[h_days] = int(quarantine_mask.sum())
 
     work = work.drop(columns=["_date_str"])
+    work.attrs["quarantine_summary"] = {
+        "events": sym_quarantined,
+        "excluded_by_horizon": excluded_by_horizon,
+        "total_excluded_observations": int(sum(excluded_by_horizon.values())),
+    }
     return work
 
 
@@ -222,6 +259,9 @@ def build_multi_stock_dataset(
     period: str = "3y",
     manager: Optional[MarketDataManager] = None,
     round_trip_cost_pct: float = DEFAULT_ROUND_TRIP_COST_PCT,
+    quarantined_events: Optional[Sequence[QuarantinedJumpEvent]] = None,
+    corporate_action_registry: Optional[CorporateActionRegistry] = None,
+    quarantine_unexplained_jumps: bool = True,
 ) -> pd.DataFrame:
     """Build a pooled multi-stock chronological dataset using Phase 1 MarketDataManager."""
     if sector_map is None:
@@ -259,6 +299,8 @@ def build_multi_stock_dataset(
         exchange_dates = []
 
     frames: List[pd.DataFrame] = []
+    agg_events: List[QuarantinedJumpEvent] = []
+    agg_excluded: Dict[int, int] = {h: 0 for h in HORIZONS}
     for sym, df in stock_dfs.items():
         if sym.startswith("^"):
             continue
@@ -270,8 +312,15 @@ def build_multi_stock_dataset(
             nifty_df=nifty_df,
             round_trip_cost_pct=round_trip_cost_pct,
             exchange_dates=exchange_dates,
+            quarantined_events=quarantined_events,
+            corporate_action_registry=corporate_action_registry,
+            quarantine_unexplained_jumps=quarantine_unexplained_jumps,
         )
         if not feat_df.empty:
+            q_sum = feat_df.attrs.get("quarantine_summary", {})
+            agg_events.extend(q_sum.get("events", []))
+            for h, cnt in q_sum.get("excluded_by_horizon", {}).items():
+                agg_excluded[h] = agg_excluded.get(h, 0) + int(cnt)
             frames.append(feat_df)
 
     if not frames:
@@ -284,4 +333,9 @@ def build_multi_stock_dataset(
     pooled["sector_rel_strength_20d"] = (pooled["ret_20d"] - sec_mean).fillna(0.0)
 
     pooled = pooled.sort_values(["timestamp", "symbol"]).reset_index(drop=True)
+    pooled.attrs["quarantine_summary"] = {
+        "events": agg_events,
+        "excluded_by_horizon": agg_excluded,
+        "total_excluded_observations": int(sum(agg_excluded.values())),
+    }
     return pooled
