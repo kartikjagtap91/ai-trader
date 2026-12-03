@@ -32,6 +32,7 @@ class NSETradingCalendar:
     """Historical NSE trading calendar validated against NIFTY 50 & equity sessions."""
 
     def __init__(self, trading_dates: List[str], special_sessions: Optional[List[str]] = None):
+        self.input_duplicate_count: int = len(trading_dates) - len(set(trading_dates))
         self.trading_dates: List[str] = sorted(set(trading_dates))
         self._pos: Dict[str, int] = {d: i for i, d in enumerate(self.trading_dates)}
         self.special_sessions: List[str] = sorted(set(special_sessions or []))
@@ -130,3 +131,66 @@ class NSETradingCalendar:
 
     def next_trading_day(self, date_str: str) -> Optional[str]:
         return self.offset_trading_day(date_str, 1)
+
+
+def audit_calendar_integrity(
+    calendar: NSETradingCalendar,
+    reference_dates: Optional[Iterable[str]] = None,
+    authoritative_sessions: Optional[Iterable[str]] = None,
+    known_special_sessions: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Audit an NSETradingCalendar for duplicates, missing sessions, holidays, and weekend sessions."""
+    raw_dates = list(calendar.trading_dates)
+    unique_dates = set(raw_dates)
+    duplicate_count = max(len(raw_dates) - len(unique_dates), int(getattr(calendar, "input_duplicate_count", 0)))
+    is_sorted = raw_dates == sorted(raw_dates)
+
+    special_set = set(known_special_sessions or calendar.special_sessions or [])
+    weekend_sessions: List[str] = []
+    unexpected_weekend_sessions: List[str] = []
+    for d in sorted(unique_dates):
+        wd = pd.Timestamp(d).weekday()
+        if wd >= 5:
+            weekend_sessions.append(d)
+            if d not in special_set:
+                unexpected_weekend_sessions.append(d)
+
+    start_dt = pd.Timestamp(min(unique_dates)) if unique_dates else None
+    end_dt = pd.Timestamp(max(unique_dates)) if unique_dates else None
+    weekday_holidays: List[str] = []
+    if start_dt is not None and end_dt is not None:
+        all_bdays = {d.strftime("%Y-%m-%d") for d in pd.bdate_range(start_dt, end_dt)}
+        weekday_holidays = sorted(all_bdays - unique_dates)
+
+    ref_set = set(reference_dates) if reference_dates is not None else set()
+    missing_from_calendar = sorted(ref_set - unique_dates) if ref_set else []
+
+    auth_set = set(authoritative_sessions) if authoritative_sessions is not None else None
+    missing_vs_authoritative = sorted(auth_set - unique_dates) if auth_set is not None else []
+    extra_vs_authoritative = sorted(unique_dates - auth_set) if auth_set is not None else []
+
+    is_authoritative = auth_set is not None
+    limitation_note = (
+        "Compared against provided authoritative NSE session records."
+        if is_authoritative
+        else "Inferred from historical price series (^NSEI and liquid equities); NOT an authoritative NSE exchange holiday master."
+    )
+
+    return {
+        "start_date": min(unique_dates) if unique_dates else None,
+        "end_date": max(unique_dates) if unique_dates else None,
+        "total_trading_days": len(unique_dates),
+        "duplicate_dates_count": duplicate_count,
+        "is_chronologically_sorted": is_sorted,
+        "weekend_sessions": weekend_sessions,
+        "known_special_sessions": sorted(special_set & unique_dates),
+        "unexpected_weekend_sessions": unexpected_weekend_sessions,
+        "weekday_holidays_count": len(weekday_holidays),
+        "weekday_holidays_sample": weekday_holidays[:20],
+        "missing_sessions_vs_reference": missing_from_calendar,
+        "missing_sessions_vs_authoritative": missing_vs_authoritative,
+        "extra_sessions_vs_authoritative": extra_vs_authoritative,
+        "is_authoritative": is_authoritative,
+        "limitation_note": limitation_note,
+    }
+
