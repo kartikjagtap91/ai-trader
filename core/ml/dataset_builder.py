@@ -13,7 +13,7 @@ from core.data.corporate_actions import (
     QuarantinedJumpEvent,
     detect_quarantined_jumps_for_df,
 )
-from core.data.data_validator import standardize_ohlcv_df
+from core.data.data_validator import PRICE_BASIS_UNKNOWN, VALID_PRICE_BASES, standardize_ohlcv_df
 from core.data.market_data_manager import MarketDataManager
 from core.data.nse_calendar import NSETradingCalendar
 
@@ -161,6 +161,15 @@ def compute_stock_features(
     work["sector_rel_strength_20d"] = 0.0  # populated across peers in build_multi_stock_dataset
     work["symbol"] = symbol
     work["sector"] = sector
+    if "price_basis" in work.columns:
+        work["price_basis"] = (
+            work["price_basis"]
+            .astype(str)
+            .where(work["price_basis"].isin(VALID_PRICE_BASES), PRICE_BASIS_UNKNOWN)
+        )
+    else:
+        attr_pb = getattr(work, "attrs", {}).get("price_basis") or getattr(df, "attrs", {}).get("price_basis")
+        work["price_basis"] = attr_pb if attr_pb in VALID_PRICE_BASES else PRICE_BASIS_UNKNOWN
 
     # Multi-horizon net-return targets aligned to the common exchange calendar:
     # Entry = exact next exchange session (T+1) Open; Exit = exact T+H exchange session Close.
@@ -333,6 +342,9 @@ def build_multi_stock_dataset(
     pooled["sector_rel_strength_20d"] = (pooled["ret_20d"] - sec_mean).fillna(0.0)
 
     pooled = pooled.sort_values(["timestamp", "symbol"]).reset_index(drop=True)
+    if "price_basis" in pooled.columns:
+        bases = sorted(set(pooled["price_basis"].dropna().astype(str).tolist()))
+        pooled.attrs["price_basis"] = bases[0] if len(bases) == 1 else ("mixed" if len(bases) > 1 else PRICE_BASIS_UNKNOWN)
     pooled.attrs["quarantine_summary"] = {
         "events": agg_events,
         "excluded_by_horizon": agg_excluded,

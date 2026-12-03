@@ -103,13 +103,14 @@ def test_model_training_calibration_save_load_and_prediction():
         assert 5 in versions and 20 in versions
         assert store.list_saved_horizons() == [5, 20]
 
-        out = predictor.predict_horizon(
+        out = predictor.predict_horizon_replay(
             horizon=5,
             stock_dfs=stock_dfs,
             sector_map=sector_map,
             nifty_df=nifty_df,
             ranking_cfg=RankingConfig(min_calibrated_prob=0.0, min_expected_return_pct=-99.0, min_risk_reward=-99.0, min_model_reliability=0.0, min_turnover_cr=0.0),
         )
+        assert out.metadata["is_replay_only"] is True
         assert out.stocks_evaluated == 5
         assert not out.all_predictions_df.empty
         assert (out.all_predictions_df["prob_up"].between(0.0, 1.0)).all()

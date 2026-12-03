@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set, Union
 
 import pandas as pd
 
@@ -15,6 +15,156 @@ from core.data.data_validator import IST, standardize_ohlcv_df
 
 CALENDAR_PARQUET = DATA_DIR / "universe" / "nse_trading_calendar.parquet"
 CALENDAR_META = DATA_DIR / "universe" / "nse_trading_calendar.meta.json"
+
+SWING_PREDICTION_CUTOFF_TIME = time(9, 15, 0)
+MARKET_CLOSE_TIME = time(15, 30, 0)
+
+
+@dataclass(frozen=True)
+class SessionCutoffResult:
+    is_valid: bool
+    status: str  # "VALID_PRE_OPEN" | "LATE_INVALID"
+    timestamp_ist: str
+    cutoff_ist: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class SwingTradeDatesResult:
+    signal_date: str
+    entry_date: str
+    exit_date: str
+    horizon: int
+    authority_status: str  # "AUTHORITATIVE" | "NON_AUTHORITATIVE_ESTIMATED"
+    is_authoritative: bool
+    notes: str = ""
+
+
+def require_ist_timestamp(ts: Union[datetime, pd.Timestamp, str]) -> datetime:
+    """Convert a timezone-aware timestamp to IST; reject naive timestamps explicitly."""
+    if isinstance(ts, str):
+        parsed = datetime.fromisoformat(ts)
+    elif isinstance(ts, pd.Timestamp):
+        if ts.tzinfo is None:
+            raise ValueError("Naive pandas Timestamp is not allowed; timezone-aware timestamp required.")
+        parsed = ts.to_pydatetime()
+    elif isinstance(ts, datetime):
+        parsed = ts
+    else:
+        raise TypeError(f"Unsupported timestamp type: {type(ts).__name__}")
+
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("Naive datetime is not allowed; timezone-aware timestamp required.")
+    return parsed.astimezone(IST)
+
+
+def evaluate_swing_prediction_cutoff(
+    prediction_ts: Union[datetime, pd.Timestamp, str],
+    target_entry_date: Optional[str] = None,
+) -> SessionCutoffResult:
+    """Verify prediction timestamp is strictly before 09:15:00 IST on target_entry_date (or prediction date)."""
+    pred_ist = require_ist_timestamp(prediction_ts)
+    cutoff_date = date.fromisoformat(target_entry_date) if target_entry_date else pred_ist.date()
+    cutoff_dt = datetime.combine(cutoff_date, SWING_PREDICTION_CUTOFF_TIME, tzinfo=IST)
+    is_valid = pred_ist < cutoff_dt
+    status = "VALID_PRE_OPEN" if is_valid else "LATE_INVALID"
+    reason = (
+        f"Prediction at {pred_ist.isoformat()} is strictly before cutoff {cutoff_dt.isoformat()}."
+        if is_valid
+        else f"Prediction at {pred_ist.isoformat()} is at/after cutoff {cutoff_dt.isoformat()}."
+    )
+    return SessionCutoffResult(
+        is_valid=is_valid,
+        status=status,
+        timestamp_ist=pred_ist.isoformat(),
+        cutoff_ist=cutoff_dt.isoformat(),
+        reason=reason,
+    )
+
+
+def is_after_market_close(ts: Union[datetime, pd.Timestamp, str]) -> bool:
+    """Return True if timezone-aware timestamp is at or after 15:30:00 IST."""
+    ts_ist = require_ist_timestamp(ts)
+    return ts_ist.time() >= MARKET_CLOSE_TIME
+
+
+def is_completed_daily_bar(
+    bar_date: Union[str, date],
+    as_of_ts: Union[datetime, pd.Timestamp, str],
+) -> bool:
+    """Return True only if bar_date represents a completed NSE daily session as of as_of_ts."""
+    as_of_ist = require_ist_timestamp(as_of_ts)
+    b_date = date.fromisoformat(bar_date) if isinstance(bar_date, str) else bar_date
+    if b_date < as_of_ist.date():
+        return True
+    if b_date == as_of_ist.date():
+        return as_of_ist.time() >= MARKET_CLOSE_TIME
+    return False
+
+
+def compute_swing_trade_dates(
+    signal_date: str,
+    horizon: int,
+    calendar: Optional["NSETradingCalendar"] = None,
+    holidays: Optional[Iterable[str]] = None,
+    special_sessions: Optional[Iterable[str]] = None,
+    authoritative_future_sessions: Optional[Iterable[str]] = None,
+) -> SwingTradeDatesResult:
+    """Compute T+1 entry_date and T+H exit_date for Swing trades, flagging non-authoritative estimates."""
+    if horizon < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
+    sig_dt = date.fromisoformat(signal_date)
+
+    if authoritative_future_sessions is not None:
+        auth_sorted = sorted(set(authoritative_future_sessions))
+        future_after = [d for d in auth_sorted if d > signal_date]
+        if len(future_after) >= horizon:
+            return SwingTradeDatesResult(
+                signal_date=signal_date,
+                entry_date=future_after[0],
+                exit_date=future_after[horizon - 1],
+                horizon=horizon,
+                authority_status="AUTHORITATIVE",
+                is_authoritative=True,
+                notes="Resolved from provided authoritative exchange session schedule.",
+            )
+
+    holiday_set: Set[str] = set(holidays or [])
+    special_set: Set[str] = set(special_sessions or [])
+    if calendar is not None:
+        special_set |= set(calendar.special_sessions)
+
+    collected: List[str] = []
+    last_known_dt = sig_dt
+    if calendar is not None and calendar.trading_dates:
+        known_after = [d for d in calendar.trading_dates if d > signal_date and d not in holiday_set]
+        collected.extend(known_after[:horizon])
+        last_known_dt = max(sig_dt, date.fromisoformat(calendar.trading_dates[-1]))
+
+    cur = last_known_dt
+    while len(collected) < horizon:
+        cur = cur + timedelta(days=1)
+        cur_str = cur.isoformat()
+        if cur_str <= signal_date:
+            continue
+        if cur_str in holiday_set:
+            continue
+        if cur.weekday() >= 5 and cur_str not in special_set:
+            continue
+        collected.append(cur_str)
+
+    return SwingTradeDatesResult(
+        signal_date=signal_date,
+        entry_date=collected[0],
+        exit_date=collected[horizon - 1],
+        horizon=horizon,
+        authority_status="NON_AUTHORITATIVE_ESTIMATED",
+        is_authoritative=False,
+        notes=(
+            "Estimated forward NSE sessions (weekends & provided holidays skipped); "
+            "authoritative future exchange holiday schedule not available."
+        ),
+    )
 
 
 @dataclass
