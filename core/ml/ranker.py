@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+import math
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
+
+from core.provenance import canonical_json
 
 
 @dataclass
@@ -17,6 +20,81 @@ class RankingConfig:
     min_turnover_cr: float = 1.0
     max_annual_volatility: float = 0.70
     min_model_reliability: float = 30.0
+
+    def __post_init__(self) -> None:
+        self.to_canonical_dict()
+
+    def to_canonical_dict(self) -> Dict[str, float]:
+        """Return a finite, deterministically ordered dictionary of all RankingConfig fields."""
+        fields_order = (
+            "max_annual_volatility",
+            "min_calibrated_prob",
+            "min_expected_return_pct",
+            "min_model_reliability",
+            "min_risk_reward",
+            "min_turnover_cr",
+        )
+        out: Dict[str, float] = {}
+        for name in fields_order:
+            val = float(getattr(self, name))
+            if not math.isfinite(val):
+                raise ValueError(f"RankingConfig.{name} must be finite, got {val!r}")
+            out[name] = 0.0 if val == 0.0 else val
+        return out
+
+    def to_canonical_json(self) -> str:
+        """Return deterministic canonical JSON representation of RankingConfig."""
+        return canonical_json(self.to_canonical_dict())
+
+
+def evaluate_individual_gates(
+    predictions_df: pd.DataFrame,
+    cfg: RankingConfig = RankingConfig(),
+) -> Tuple[pd.DataFrame, int]:
+    """Evaluate individual RankingConfig gates per symbol without modifying rank_stocks() behaviour."""
+    if predictions_df is None or predictions_df.empty:
+        return pd.DataFrame(), 0
+
+    work = predictions_df.copy()
+    passed_list: List[bool] = []
+    reasons_list: List[List[str]] = []
+
+    for _, row in work.iterrows():
+        reasons: List[str] = []
+        if row.get("confidence_label") == "UNAVAILABLE":
+            reasons.append("confidence_unavailable")
+
+        p_up = row.get("prob_up")
+        if not (pd.notna(p_up) and float(p_up) >= cfg.min_calibrated_prob):
+            reasons.append("prob_up_below_min")
+
+        exp_r = row.get("expected_return_pct")
+        if not (pd.notna(exp_r) and float(exp_r) >= cfg.min_expected_return_pct):
+            reasons.append("expected_return_below_min")
+
+        rr = row.get("risk_reward")
+        if not (pd.notna(rr) and float(rr) >= cfg.min_risk_reward):
+            reasons.append("risk_reward_below_min")
+
+        turn = row.get("avg_turnover_cr_20d")
+        if not (pd.notna(turn) and float(turn) >= cfg.min_turnover_cr):
+            reasons.append("turnover_below_min")
+
+        vol = row.get("volatility_20d")
+        if not (pd.notna(vol) and float(vol) <= cfg.max_annual_volatility):
+            reasons.append("volatility_above_max")
+
+        rel = row.get("model_reliability")
+        if not (pd.notna(rel) and float(rel) >= cfg.min_model_reliability):
+            reasons.append("reliability_below_min")
+
+        passed = len(reasons) == 0
+        passed_list.append(passed)
+        reasons_list.append(reasons)
+
+    work["passed_individual_gates"] = passed_list
+    work["filter_reasons"] = reasons_list
+    return work, int(sum(passed_list))
 
 
 def rank_stocks(

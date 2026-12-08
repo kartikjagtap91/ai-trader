@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Dict, List, Optional
+from datetime import datetime, timezone
+import math
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
-from config import DEFAULT_UNIVERSE
+from config import CostConfig, DEFAULT_UNIVERSE
 from core.data.corporate_actions import inspect_price_adjustment_state
 from core.data.data_validator import (
     IST,
@@ -32,7 +33,13 @@ from core.ml.dataset_builder import (
 )
 from core.ml.model_comparison import train_and_compare_horizon
 from core.ml.model_store import ModelStore
-from core.ml.ranker import RankingConfig, rank_stocks
+from core.ml.ranker import RankingConfig, evaluate_individual_gates, rank_stocks
+from core.provenance import (
+    capture_runtime_environment,
+    compute_environment_hash,
+    get_git_commit_info,
+    sha256_canonical,
+)
 
 
 EXECUTABLE_SWING_BASES = {
@@ -40,6 +47,36 @@ EXECUTABLE_SWING_BASES = {
     PRICE_BASIS_YFINANCE_SPLIT,
     PRICE_BASIS_PIPELINE_SPLIT_ADJUSTED,
 }
+
+
+def serialize_raw_feature_row(
+    row_values: Sequence[Any],
+    feature_version: str,
+    feature_columns: Sequence[str],
+) -> Tuple[List[Optional[float]], str]:
+    """Convert raw model-input row to native floats/nulls (-0.0 -> 0.0, reject +/-inf) and hash."""
+    if len(row_values) != len(feature_columns):
+        raise ValueError(
+            f"Feature length mismatch: got {len(row_values)} values for {len(feature_columns)} columns."
+        )
+    clean_vals: List[Optional[float]] = []
+    for col_name, val in zip(feature_columns, row_values):
+        if val is None or pd.isna(val):
+            clean_vals.append(None)
+            continue
+        if isinstance(val, bool):
+            raise ValueError(f"Invalid boolean value in numeric feature '{col_name}'.")
+        f_val = float(val)
+        if not math.isfinite(f_val):
+            raise ValueError(f"Non-finite infinity value in feature '{col_name}': {val!r}")
+        clean_vals.append(0.0 if f_val == 0.0 else f_val)
+
+    payload = {
+        "feature_version": str(feature_version),
+        "feature_columns": [str(c) for c in feature_columns],
+        "feature_values": clean_vals,
+    }
+    return clean_vals, sha256_canonical(payload)
 
 
 @dataclass
@@ -119,6 +156,7 @@ class MultiStockPredictor:
         symbols: Optional[List[str]] = None,
         period: str = "1y",
         ranking_cfg: RankingConfig = RankingConfig(),
+        cost_cfg: Optional[CostConfig] = None,
         as_of: Optional[datetime] = None,
         max_data_age_days: int = 7,
         holidays: Optional[List[str]] = None,
@@ -134,6 +172,7 @@ class MultiStockPredictor:
             symbols=symbols,
             period=period,
             ranking_cfg=ranking_cfg,
+            cost_cfg=cost_cfg,
             as_of=as_of,
             enforce_safety=True,
             max_data_age_days=max_data_age_days,
@@ -151,6 +190,7 @@ class MultiStockPredictor:
         symbols: Optional[List[str]] = None,
         period: str = "1y",
         ranking_cfg: RankingConfig = RankingConfig(),
+        cost_cfg: Optional[CostConfig] = None,
         as_of: Optional[datetime] = None,
     ) -> HorizonPredictionOutput:
         """Test/replay-only scoring path (NOT for executable Swing predictions or shadow logging)."""
@@ -162,6 +202,7 @@ class MultiStockPredictor:
             symbols=symbols,
             period=period,
             ranking_cfg=ranking_cfg,
+            cost_cfg=cost_cfg,
             as_of=as_of,
             enforce_safety=False,
         )
@@ -175,6 +216,7 @@ class MultiStockPredictor:
         symbols: Optional[List[str]] = None,
         period: str = "1y",
         ranking_cfg: RankingConfig = RankingConfig(),
+        cost_cfg: Optional[CostConfig] = None,
         as_of: Optional[datetime] = None,
         enforce_safety: bool = True,
         max_data_age_days: int = 7,
@@ -333,10 +375,23 @@ class MultiStockPredictor:
             authoritative_future_sessions=authoritative_future_sessions,
         )
         cutoff = evaluate_swing_prediction_cutoff(now_ist, target_entry_date=trade_dates.entry_date)
+        now_utc_iso = now_ist.astimezone(timezone.utc).isoformat(timespec="seconds")
+        inf_env = capture_runtime_environment()
+        inf_env_hash = compute_environment_hash(inf_env)
+        inf_git = get_git_commit_info()
+        resolved_cost_cfg = cost_cfg or CostConfig()
+        feat_version = str(artifact.get("feature_version", meta.get("feature_version", "")))
 
         enriched_meta = {
             **meta,
             "is_replay_only": not enforce_safety,
+            "model_version": meta.get("version"),
+            "artifact_sha256": meta.get("artifact_sha256"),
+            "artifact_hash_status": meta.get("artifact_hash_status"),
+            "historically_verified": meta.get("historically_verified"),
+            "latest_pointer_hash_status": meta.get("latest_pointer_hash_status"),
+            "feature_version": feat_version,
+            "feature_columns": list(cols),
             "signal_date": trade_dates.signal_date,
             "target_entry_date": trade_dates.entry_date,
             "target_exit_date": trade_dates.exit_date,
@@ -344,6 +399,22 @@ class MultiStockPredictor:
             "cutoff_status": cutoff.status,
             "cutoff_ist": cutoff.cutoff_ist,
             "prediction_time_ist": now_ist.isoformat(timespec="seconds"),
+            "logged_at_utc": now_utc_iso,
+            "inference_data_max_timestamp": latest_ts.isoformat() if not pd.isna(latest_ts) else None,
+            "train_data_max_timestamp": meta.get("data_max_timestamp"),
+            "inference_environment": inf_env,
+            "inference_env_hash": inf_env_hash,
+            "inference_git_commit": inf_git.get("git_commit"),
+            "inference_git_dirty": inf_git.get("git_dirty"),
+            "inference_git_available": inf_git.get("git_available"),
+            "train_environment": meta.get("train_environment"),
+            "train_env_hash": meta.get("train_env_hash"),
+            "train_git_commit": meta.get("git_commit"),
+            "ranking_cfg_json": ranking_cfg.to_canonical_json(),
+            "cost_cfg_json": resolved_cost_cfg.to_canonical_json(),
+            "symbols_evaluated": len(latest),
+            "symbols_passed_individual_gates": 0,
+            "portfolio_allocation_applied": False,
             "auto_adjusted_rejected": auto_adj_rejected,
             "unknown_basis_rejected": unknown_basis_rejected,
             "partial_day_rejected": partial_day_rejected,
@@ -403,6 +474,41 @@ class MultiStockPredictor:
             else:
                 conf_labels.append("CALIBRATED")
 
+        raw_feature_vectors: List[Optional[List[Optional[float]]]] = []
+        feature_hashes: List[Optional[str]] = []
+        serialization_errors: List[Dict[str, str]] = []
+        for idx_row in range(len(latest)):
+            sym_name = str(latest["symbol"].iloc[idx_row])
+            try:
+                vec, f_hash = serialize_raw_feature_row(
+                    X[idx_row],
+                    feature_version=feat_version,
+                    feature_columns=cols,
+                )
+                raw_feature_vectors.append(vec)
+                feature_hashes.append(f_hash)
+            except Exception as exc:
+                raw_feature_vectors.append(None)
+                feature_hashes.append(None)
+                serialization_errors.append({"symbol": sym_name, "error": str(exc)})
+
+        if serialization_errors:
+            enriched_meta["feature_serialization_errors"] = serialization_errors
+            return HorizonPredictionOutput(
+                horizon=horizon,
+                model_name=artifact["best_model_name"],
+                trained_at=meta["trained_at"],
+                model_version=meta["version"],
+                data_freshness=freshness,
+                stocks_evaluated=0,
+                model_reliability=float(artifact["reliability_score"]),
+                status=f"NO TRADE — FEATURE_SERIALIZATION_FAILED: {serialization_errors}",
+                ranked_df=pd.DataFrame(),
+                all_predictions_df=pd.DataFrame(),
+                metadata=enriched_meta,
+                is_executable=False,
+            )
+
         pred_time = now_ist.isoformat(timespec="seconds")
         all_preds = pd.DataFrame(
             {
@@ -411,7 +517,10 @@ class MultiStockPredictor:
                 "close": np.round(latest["close"].values, 2),
                 "prob_up": np.round(cal_probs, 3),
                 "prob_down": np.round(1.0 - cal_probs, 3),
+                "raw_prob_up": raw_probs.astype(float),
+                "calibrated_prob_up": cal_probs.astype(float),
                 "expected_return_pct": np.round(exp_ret_pct, 2),
+                "expected_return_raw_pct": exp_ret_pct.astype(float),
                 "expected_downside_pct": np.round(exp_downside_pct, 2),
                 "risk_reward": np.round(risk_reward, 2),
                 "avg_turnover_cr_20d": np.round(latest["avg_turnover_cr_20d"].values, 2),
@@ -422,8 +531,13 @@ class MultiStockPredictor:
                 "prediction_timestamp": pred_time,
                 "data_timestamp": pd.to_datetime(latest["timestamp"]).dt.strftime("%Y-%m-%d"),
                 "price_basis": latest["price_basis"].values if "price_basis" in latest.columns else "unknown",
+                "raw_feature_values": raw_feature_vectors,
+                "feature_hash": feature_hashes,
             }
         )
+
+        all_preds, n_passed_gates = evaluate_individual_gates(all_preds, cfg=ranking_cfg)
+        enriched_meta["symbols_passed_individual_gates"] = n_passed_gates
 
         ranked_df, status = rank_stocks(all_preds, cfg=ranking_cfg)
         is_exec = bool(enforce_safety and not ranked_df.empty and not status.startswith("NO TRADE"))
