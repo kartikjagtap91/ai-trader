@@ -1,8 +1,11 @@
 """Central configuration for the AI Paper-Trading & Analytics Platform."""
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List
+
+from core.provenance import canonical_json
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -32,6 +35,39 @@ class CostConfig:
     sebi_charges_pct: float = 0.000001
     gst_pct: float = 0.18  # 18% GST on brokerage + txn charges
     slippage_pct: float = 0.0005  # 5 bps simulated slippage
+    stamp_duty_buy_pct: float = 0.0
+    dp_sell_charge_inr: float = 0.0
+    bid_ask_spread_pct: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.to_canonical_dict()
+
+    def to_canonical_dict(self) -> Dict[str, float]:
+        """Return a finite, deterministically ordered dictionary of all CostConfig fields."""
+        fields_order = (
+            "bid_ask_spread_pct",
+            "brokerage_cap_inr",
+            "brokerage_pct",
+            "dp_sell_charge_inr",
+            "exchange_txn_pct",
+            "gst_pct",
+            "sebi_charges_pct",
+            "slippage_pct",
+            "stamp_duty_buy_pct",
+            "stt_delivery_pct",
+            "stt_intraday_sell_pct",
+        )
+        out: Dict[str, float] = {}
+        for name in fields_order:
+            val = float(getattr(self, name))
+            if not math.isfinite(val):
+                raise ValueError(f"CostConfig.{name} must be finite, got {val!r}")
+            out[name] = 0.0 if val == 0.0 else val
+        return out
+
+    def to_canonical_json(self) -> str:
+        """Return deterministic canonical JSON representation of CostConfig."""
+        return canonical_json(self.to_canonical_dict())
 
 
 # Comprehensive multi-sector Indian equity baseline (used alongside full NSE/BSE master loader)
